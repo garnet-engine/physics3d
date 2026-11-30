@@ -1,0 +1,11 @@
+[package]
+name = "garnet-physics3d"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+rapier3d = "=0.32.0"

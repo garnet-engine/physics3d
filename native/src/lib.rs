@@ -1,0 +1,1033 @@
+use rapier3d::control::{CharacterLength, KinematicCharacterController};
+use rapier3d::geometry::{Array2, Ray};
+use rapier3d::math::{Pose, Vector};
+use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl From<Vec3> for Vector {
+    fn from(v: Vec3) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+}
+
+impl From<Vector> for Vec3 {
+    fn from(v: Vector) -> Self {
+        Self {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct BodyPose {
+    position: Vec3,
+    rotation: [f32; 4],
+}
+
+#[repr(C)]
+pub struct Hit {
+    body: u64,
+    distance: f32,
+    point: Vec3,
+    normal: Vec3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Contact {
+    first: u64,
+    second: u64,
+    began: bool,
+    sensor: bool,
+    point: Vec3,
+    normal: Vec3,
+    impulse: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ContactData {
+    point: Vec3,
+    normal: Vec3,
+    impulse: f32,
+}
+
+const NO_CONTACT: ContactData = ContactData {
+    point: Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    normal: Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    impulse: 0.0,
+};
+
+#[repr(C)]
+pub struct JointSpec {
+    kind: i32,
+    anchor1: Vec3,
+    anchor2: Vec3,
+    axis1: Vec3,
+    axis2: Vec3,
+    limited: bool,
+    limit_min: f32,
+    limit_max: f32,
+    swing: f32,
+    stiffness: f32,
+    damping: f32,
+    break_impulse: f32,
+    contacts: bool,
+}
+
+#[repr(C)]
+pub struct Motion {
+    linear: Vec3,
+    angular: Vec3,
+}
+
+#[repr(C)]
+pub struct ColliderPart {
+    kind: i32,
+    dimensions: Vec3,
+    offset: Vec3,
+}
+
+pub struct World {
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    handles: HashMap<u64, RigidBodyHandle>,
+    impulse_joints: ImpulseJointSet,
+    joint_handles: HashMap<u64, (ImpulseJointHandle, u64, u64)>,
+    joint_breaks: HashMap<u64, f32>,
+    broken: Vec<u64>,
+    impact_thresholds: HashMap<u64, f32>,
+    contact_data: BTreeMap<(u64, u64), ContactData>,
+    impacts: Vec<Contact>,
+    multibody_joints: MultibodyJointSet,
+    ccd: CCDSolver,
+    islands: IslandManager,
+    broad: BroadPhaseBvh,
+    narrow: NarrowPhase,
+    pipeline: PhysicsPipeline,
+    settings: IntegrationParameters,
+    gravity: Vector,
+    contacts: BTreeSet<(u64, u64, bool)>,
+    changes: Vec<Contact>,
+}
+
+impl World {
+    fn add(&mut self, id: u64, kind: i32, at: Vec3, collider: ColliderBuilder) {
+        let builder = match kind {
+            1 => RigidBodyBuilder::dynamic(),
+            2 => RigidBodyBuilder::kinematic_position_based(),
+            _ => RigidBodyBuilder::fixed(),
+        };
+        let body = self.bodies.insert(builder.translation(at.into()).build());
+        self.colliders.insert_with_parent(
+            collider.user_data(id.into()).build(),
+            body,
+            &mut self.bodies,
+        );
+        self.handles.insert(id, body);
+    }
+
+    fn queries(&self, exclude: u64, groups: Option<InteractionGroups>) -> QueryPipeline<'_> {
+        let mut filter = QueryFilter::default().exclude_sensors();
+        if let Some(groups) = groups {
+            filter = filter.groups(groups);
+        }
+        if let Some(&handle) = self.handles.get(&exclude) {
+            filter = filter.exclude_rigid_body(handle);
+        }
+        self.broad.as_query_pipeline(
+            self.narrow.query_dispatcher(),
+            &self.bodies,
+            &self.colliders,
+            filter,
+        )
+    }
+}
+
+fn collision_groups(category: u32, mask: u32) -> InteractionGroups {
+    InteractionGroups::new(
+        Group::from_bits_retain(category),
+        Group::from_bits_retain(mask),
+        InteractionTestMode::And,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_new(gravity: Vec3, seconds: f32) -> *mut World {
+    Box::into_raw(Box::new(World {
+        bodies: RigidBodySet::new(),
+        colliders: ColliderSet::new(),
+        handles: HashMap::new(),
+        impulse_joints: ImpulseJointSet::new(),
+        joint_handles: HashMap::new(),
+        joint_breaks: HashMap::new(),
+        broken: Vec::new(),
+        impact_thresholds: HashMap::new(),
+        contact_data: BTreeMap::new(),
+        impacts: Vec::new(),
+        multibody_joints: MultibodyJointSet::new(),
+        ccd: CCDSolver::new(),
+        islands: IslandManager::new(),
+        broad: BroadPhaseBvh::new(),
+        narrow: NarrowPhase::new(),
+        pipeline: PhysicsPipeline::new(),
+        settings: IntegrationParameters {
+            dt: seconds,
+            ..Default::default()
+        },
+        gravity: gravity.into(),
+        contacts: BTreeSet::new(),
+        changes: Vec::new(),
+    }))
+}
+
+/// # Safety
+/// The pointer must be the live, uniquely owned result of garnet_physics3d_new.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_drop(world: *mut World) {
+    // The Crystal owner hands back the unique pointer returned by new.
+    drop(unsafe { Box::from_raw(world) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_insert(
+    world: &mut World,
+    id: u64,
+    kind: i32,
+    shape: i32,
+    dimensions: Vec3,
+    at: Vec3,
+    category: u32,
+    mask: u32,
+    sensor: bool,
+) {
+    let collider = match shape {
+        1 => ColliderBuilder::ball(dimensions.x),
+        2 => ColliderBuilder::capsule_y(dimensions.x, dimensions.y),
+        _ => ColliderBuilder::cuboid(dimensions.x, dimensions.y, dimensions.z),
+    };
+    let mut collider = collider
+        .collision_groups(collision_groups(category, mask))
+        .sensor(sensor);
+    if sensor {
+        collider = collider.active_collision_types(ActiveCollisionTypes::all());
+    }
+    world.add(id, kind, at, collider);
+}
+
+/// # Safety
+/// Parts must point to a readable array of count compound shapes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_compound(
+    world: &mut World,
+    id: u64,
+    kind: i32,
+    parts: *const ColliderPart,
+    count: usize,
+    at: Vec3,
+    category: u32,
+    mask: u32,
+    sensor: bool,
+) {
+    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
+    let parts = parts
+        .iter()
+        .map(|part| {
+            let size = part.dimensions;
+            let shape = match part.kind {
+                1 => SharedShape::ball(size.x),
+                2 => SharedShape::capsule_y(size.x, size.y),
+                _ => SharedShape::cuboid(size.x, size.y, size.z),
+            };
+            (Pose::from_translation(part.offset.into()), shape)
+        })
+        .collect();
+    let mut collider = ColliderBuilder::compound(parts)
+        .collision_groups(collision_groups(category, mask))
+        .sensor(sensor);
+    if sensor {
+        collider = collider.active_collision_types(ActiveCollisionTypes::all());
+    }
+    world.add(id, kind, at, collider);
+}
+
+fn joint_frame(anchor: Vec3, axis: Vec3) -> Pose {
+    let axis = Vector::from(axis).normalize_or(Vector::X);
+    Pose::from_parts(anchor.into(), Rotation::from_rotation_arc(Vector::X, axis))
+}
+
+/// Creates a fixed (0), spherical (1) or revolute (2) joint. Each body's local
+/// frame places its X axis along the supplied axis: the twist axis of a
+/// spherical joint and the hinge of a revolute joint.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_joint(
+    world: &mut World,
+    id: u64,
+    first: u64,
+    second: u64,
+    spec: &JointSpec,
+) -> bool {
+    let (Some(&left), Some(&right)) = (world.handles.get(&first), world.handles.get(&second))
+    else {
+        return false;
+    };
+    let locked = match spec.kind {
+        1 => JointAxesMask::LOCKED_SPHERICAL_AXES,
+        2 => JointAxesMask::LOCKED_REVOLUTE_AXES,
+        _ => JointAxesMask::LOCKED_FIXED_AXES,
+    };
+    let mut joint = GenericJointBuilder::new(locked)
+        .local_frame1(joint_frame(spec.anchor1, spec.axis1))
+        .local_frame2(joint_frame(spec.anchor2, spec.axis2))
+        .contacts_enabled(spec.contacts)
+        .build();
+    let free: &[JointAxis] = match spec.kind {
+        1 => &[JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ],
+        2 => &[JointAxis::AngX],
+        _ => &[],
+    };
+    if spec.limited && !free.is_empty() {
+        joint.set_limits(JointAxis::AngX, [spec.limit_min, spec.limit_max]);
+    }
+    if spec.kind == 1 && spec.swing > 0.0 {
+        joint.set_limits(JointAxis::AngY, [-spec.swing, spec.swing]);
+        joint.set_limits(JointAxis::AngZ, [-spec.swing, spec.swing]);
+    }
+    if spec.stiffness > 0.0 || spec.damping > 0.0 {
+        for &axis in free {
+            joint.set_motor_position(axis, 0.0, spec.stiffness, spec.damping);
+        }
+    }
+    let handle = world.impulse_joints.insert(left, right, joint, true);
+    world.joint_handles.insert(id, (handle, first, second));
+    if spec.break_impulse > 0.0 {
+        world.joint_breaks.insert(id, spec.break_impulse);
+    }
+    true
+}
+
+/// Drives one free angular axis (0 = twist/hinge, 1 and 2 = swing) toward a target angle.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_joint_motor(
+    world: &mut World,
+    id: u64,
+    axis: i32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+) -> bool {
+    let Some(&(handle, _, _)) = world.joint_handles.get(&id) else {
+        return false;
+    };
+    let Some(joint) = world.impulse_joints.get_mut(handle, true) else {
+        return false;
+    };
+    let axis = match axis {
+        1 => JointAxis::AngY,
+        2 => JointAxis::AngZ,
+        _ => JointAxis::AngX,
+    };
+    if joint.data.locked_axes.contains(axis.into()) {
+        return false;
+    }
+    joint
+        .data
+        .set_motor_position(axis, target, stiffness, damping);
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_broken_count(world: &World) -> usize {
+    world.broken.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_broken(world: &World, offset: usize) -> u64 {
+    world.broken.get(offset).copied().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_remove_joint(world: &mut World, id: u64) -> bool {
+    if let Some((handle, _, _)) = world.joint_handles.remove(&id) {
+        world.joint_breaks.remove(&id);
+        return world.impulse_joints.remove(handle, true).is_some();
+    }
+    false
+}
+
+/// # Safety
+/// Samples must point to a readable row-major grid of rows times columns floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_heightfield(
+    world: &mut World,
+    id: u64,
+    rows: u32,
+    columns: u32,
+    samples: *const f32,
+    size: Vec3,
+    at: Vec3,
+    category: u32,
+    mask: u32,
+) {
+    let (rows, columns) = (rows as usize, columns as usize);
+    // Crystal passes a validated row-major grid for the duration of this call.
+    let samples = unsafe { std::slice::from_raw_parts(samples, rows * columns) };
+    let mut column_major = vec![0.0; samples.len()];
+    for z in 0..rows {
+        for x in 0..columns {
+            column_major[z + x * rows] = samples[z * columns + x];
+        }
+    }
+    let collider =
+        ColliderBuilder::heightfield(Array2::new(rows, columns, column_major), size.into())
+            .collision_groups(collision_groups(category, mask));
+    world.add(id, 0, at, collider);
+}
+
+/// # Safety
+/// The two input pointers must address readable arrays of their supplied lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_triangle_mesh(
+    world: &mut World,
+    id: u64,
+    vertices: *const Vec3,
+    vertex_count: usize,
+    indices: *const u32,
+    index_count: usize,
+    at: Vec3,
+    category: u32,
+    mask: u32,
+) -> bool {
+    let vertices = unsafe { std::slice::from_raw_parts(vertices, vertex_count) };
+    let vertices = vertices.iter().copied().map(Vector::from).collect();
+    let indices = unsafe { std::slice::from_raw_parts(indices, index_count) };
+    let triangles = indices
+        .chunks_exact(3)
+        .map(|i| [i[0], i[1], i[2]])
+        .collect();
+    let Ok(collider) = ColliderBuilder::trimesh(vertices, triangles) else {
+        return false;
+    };
+    world.add(
+        id,
+        0,
+        at,
+        collider.collision_groups(collision_groups(category, mask)),
+    );
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_remove(world: &mut World, id: u64) {
+    if let Some(handle) = world.handles.remove(&id) {
+        world.impact_thresholds.remove(&id);
+        let breaks = &mut world.joint_breaks;
+        world.joint_handles.retain(|joint, &mut (_, a, b)| {
+            let keep = a != id && b != id;
+            if !keep {
+                breaks.remove(joint);
+            }
+            keep
+        });
+        world.bodies.remove(
+            handle,
+            &mut world.islands,
+            &mut world.colliders,
+            &mut world.impulse_joints,
+            &mut world.multibody_joints,
+            true,
+        );
+    }
+}
+
+/// Changes the length of each following step, for slow motion. Kinematic
+/// targets and velocities are interpreted against the new step.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_set_step(world: &mut World, seconds: f32) {
+    world.settings.dt = seconds;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_step(world: &mut World) {
+    world.pipeline.step(
+        world.gravity,
+        &world.settings,
+        &mut world.islands,
+        &mut world.broad,
+        &mut world.narrow,
+        &mut world.bodies,
+        &mut world.colliders,
+        &mut world.impulse_joints,
+        &mut world.multibody_joints,
+        &mut world.ccd,
+        &(),
+        &(),
+    );
+    world.broken.clear();
+    let mut snapped = Vec::new();
+    for (&id, &limit) in &world.joint_breaks {
+        let Some(&(handle, _, _)) = world.joint_handles.get(&id) else {
+            continue;
+        };
+        if let Some(joint) = world.impulse_joints.get(handle) {
+            let i = joint.impulses;
+            let linear = (i[0] * i[0] + i[1] * i[1] + i[2] * i[2]).sqrt();
+            let angular = (i[3] * i[3] + i[4] * i[4] + i[5] * i[5]).sqrt();
+            if linear.max(angular) >= limit {
+                snapped.push(id);
+            }
+        }
+    }
+    snapped.sort_unstable();
+    for id in snapped {
+        if let Some((handle, _, _)) = world.joint_handles.remove(&id) {
+            world.joint_breaks.remove(&id);
+            world.impulse_joints.remove(handle, true);
+            world.broken.push(id);
+        }
+    }
+    let mut data = BTreeMap::new();
+    let mut current: BTreeSet<_> = BTreeSet::new();
+    for pair in world.narrow.contact_pairs() {
+        if !pair.has_any_active_contact() {
+            continue;
+        }
+        let (Some(c1), Some(c2)) = (
+            world.colliders.get(pair.collider1),
+            world.colliders.get(pair.collider2),
+        ) else {
+            continue;
+        };
+        let (a, b) = (c1.user_data as u64, c2.user_data as u64);
+        let mut impulse = 0.0;
+        let mut point = Vector::ZERO;
+        let mut normal = Vector::ZERO;
+        let mut strongest = -1.0;
+        for manifold in &pair.manifolds {
+            let total: f32 = manifold.points.iter().map(|p| p.data.impulse).sum();
+            impulse += total;
+            if total > strongest
+                && let Some(contact) = manifold.data.solver_contacts.first()
+            {
+                strongest = total;
+                point = contact.point;
+                normal = manifold.data.normal;
+            }
+        }
+        // Report the normal pointing from the lower id toward the higher id.
+        if a > b {
+            normal = -normal;
+        }
+        let key = (a.min(b), a.max(b));
+        data.insert(
+            key,
+            ContactData {
+                point: point.into(),
+                normal: normal.into(),
+                impulse,
+            },
+        );
+        current.insert((key.0, key.1, false));
+    }
+    current.extend(
+        world
+            .narrow
+            .intersection_pairs()
+            .filter_map(|(first, second, overlaps)| {
+                if !overlaps {
+                    return None;
+                }
+                let first = world.colliders.get(first)?;
+                let second = world.colliders.get(second)?;
+                let a = first.user_data as u64;
+                let b = second.user_data as u64;
+                Some(if first.is_sensor() {
+                    (a, b, true)
+                } else {
+                    (b, a, true)
+                })
+            }),
+    );
+    world.changes.clear();
+    world.changes.extend(
+        world
+            .contacts
+            .difference(&current)
+            .map(|&(first, second, sensor)| {
+                let last = if sensor {
+                    NO_CONTACT
+                } else {
+                    world
+                        .contact_data
+                        .get(&(first, second))
+                        .copied()
+                        .unwrap_or(NO_CONTACT)
+                };
+                Contact {
+                    first,
+                    second,
+                    began: false,
+                    sensor,
+                    point: last.point,
+                    normal: last.normal,
+                    impulse: 0.0,
+                }
+            }),
+    );
+    world.changes.extend(
+        current
+            .difference(&world.contacts)
+            .map(|&(first, second, sensor)| {
+                let now = if sensor {
+                    NO_CONTACT
+                } else {
+                    data.get(&(first, second)).copied().unwrap_or(NO_CONTACT)
+                };
+                Contact {
+                    first,
+                    second,
+                    began: true,
+                    sensor,
+                    point: now.point,
+                    normal: now.normal,
+                    impulse: now.impulse,
+                }
+            }),
+    );
+    world.impacts.clear();
+    if !world.impact_thresholds.is_empty() {
+        for (&(first, second), now) in &data {
+            let limit = [first, second]
+                .iter()
+                .filter_map(|id| world.impact_thresholds.get(id))
+                .copied()
+                .reduce(f32::min);
+            if limit.is_some_and(|limit| now.impulse >= limit) {
+                world.impacts.push(Contact {
+                    first,
+                    second,
+                    began: !world.contacts.contains(&(first, second, false)),
+                    sensor: false,
+                    point: now.point,
+                    normal: now.normal,
+                    impulse: now.impulse,
+                });
+            }
+        }
+    }
+    world.contacts = current;
+    world.contact_data = data;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_contact_count(world: &World) -> usize {
+    world.changes.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_contact(
+    world: &World,
+    offset: usize,
+    output: &mut Contact,
+) -> bool {
+    let Some(contact) = world.changes.get(offset) else {
+        return false;
+    };
+    *output = *contact;
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_impact_count(world: &World) -> usize {
+    world.impacts.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_impact(
+    world: &World,
+    offset: usize,
+    output: &mut Contact,
+) -> bool {
+    let Some(contact) = world.impacts.get(offset) else {
+        return false;
+    };
+    *output = *contact;
+    true
+}
+
+/// Reports every touching pair involving this body whose total impulse reaches the threshold.
+/// A negative threshold stops reporting.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_impact_threshold(world: &mut World, id: u64, threshold: f32) {
+    if threshold < 0.0 {
+        world.impact_thresholds.remove(&id);
+    } else if world.handles.contains_key(&id) {
+        world.impact_thresholds.insert(id, threshold);
+    }
+}
+
+fn body_mut(world: &mut World, id: u64) -> Option<&mut RigidBody> {
+    let handle = *world.handles.get(&id)?;
+    world.bodies.get_mut(handle)
+}
+
+fn rotation(q: [f32; 4]) -> Rotation {
+    Rotation::from_xyzw(q[0], q[1], q[2], q[3]).normalize()
+}
+
+/// Sets both translation and orientation for the next position-based kinematic step.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_target_pose(world: &mut World, id: u64, pose: &BodyPose) {
+    if let Some(body) = body_mut(world, id) {
+        body.set_next_kinematic_position(Pose::from_parts(
+            pose.position.into(),
+            rotation(pose.rotation),
+        ));
+    }
+}
+
+/// Moves a body immediately without sweeping, for pooling and respawning.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_teleport_pose(world: &mut World, id: u64, pose: &BodyPose) {
+    if let Some(body) = body_mut(world, id) {
+        let pose = Pose::from_parts(pose.position.into(), rotation(pose.rotation));
+        body.set_position(pose, true);
+        if body.is_kinematic() {
+            body.set_next_kinematic_position(pose);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_set_kind(world: &mut World, id: u64, kind: i32) {
+    if let Some(body) = body_mut(world, id) {
+        let kind = match kind {
+            1 => RigidBodyType::Dynamic,
+            2 => RigidBodyType::KinematicPositionBased,
+            _ => RigidBodyType::Fixed,
+        };
+        body.set_body_type(kind, true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_apply_impulse(
+    world: &mut World,
+    id: u64,
+    impulse: Vec3,
+    point: Vec3,
+    at_point: bool,
+) {
+    if let Some(body) = body_mut(world, id) {
+        if at_point {
+            body.apply_impulse_at_point(impulse.into(), point.into(), true);
+        } else {
+            body.apply_impulse(impulse.into(), true);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_apply_torque_impulse(world: &mut World, id: u64, torque: Vec3) {
+    if let Some(body) = body_mut(world, id) {
+        body.apply_torque_impulse(torque.into(), true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_angular_velocity(world: &mut World, id: u64, velocity: Vec3) {
+    if let Some(body) = body_mut(world, id) {
+        body.set_angvel(velocity.into(), true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_motion(world: &World, id: u64, output: &mut Motion) -> bool {
+    let Some(body) = world.handles.get(&id).and_then(|h| world.bodies.get(*h)) else {
+        return false;
+    };
+    *output = Motion {
+        linear: body.linvel().into(),
+        angular: body.angvel().into(),
+    };
+    true
+}
+
+/// Applies friction, restitution and density to every collider of the body and refreshes its mass.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_material(
+    world: &mut World,
+    id: u64,
+    friction: f32,
+    restitution: f32,
+    density: f32,
+) {
+    let Some(&handle) = world.handles.get(&id) else {
+        return;
+    };
+    let colliders: Vec<_> = world.bodies[handle].colliders().to_vec();
+    for collider in colliders {
+        if let Some(collider) = world.colliders.get_mut(collider) {
+            collider.set_friction(friction);
+            collider.set_restitution(restitution);
+            collider.set_density(density);
+        }
+    }
+    world.bodies[handle].recompute_mass_properties_from_colliders(&world.colliders);
+}
+
+/// Also reports contacts against kinematic and fixed bodies, which are skipped by default.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_kinematic_contacts(world: &mut World, id: u64, enabled: bool) {
+    let Some(&handle) = world.handles.get(&id) else {
+        return;
+    };
+    let types = if enabled {
+        ActiveCollisionTypes::all()
+    } else {
+        ActiveCollisionTypes::default()
+    };
+    let colliders: Vec<_> = world.bodies[handle].colliders().to_vec();
+    for collider in colliders {
+        if let Some(collider) = world.colliders.get_mut(collider)
+            && !collider.is_sensor()
+        {
+            collider.set_active_collision_types(types);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_ccd(world: &mut World, id: u64, enabled: bool) {
+    if let Some(body) = body_mut(world, id) {
+        body.enable_ccd(enabled);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_damping(world: &mut World, id: u64, linear: f32, angular: f32) {
+    if let Some(body) = body_mut(world, id) {
+        body.set_linear_damping(linear);
+        body.set_angular_damping(angular);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_gravity_scale(world: &mut World, id: u64, scale: f32) {
+    if let Some(body) = body_mut(world, id) {
+        body.set_gravity_scale(scale, true);
+    }
+}
+
+/// Mode 0 wakes the body, 1 puts it to sleep.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_sleep(world: &mut World, id: u64, mode: i32) {
+    if let Some(body) = body_mut(world, id) {
+        if mode == 1 {
+            body.sleep();
+        } else {
+            body.wake_up(true);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_sleeping(world: &World, id: u64) -> bool {
+    world
+        .handles
+        .get(&id)
+        .and_then(|h| world.bodies.get(*h))
+        .is_some_and(|body| body.is_sleeping())
+}
+
+/// Velocity thresholds below which the body may fall asleep. The linear one is in units per second.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_sleep_threshold(
+    world: &mut World,
+    id: u64,
+    linear: f32,
+    angular: f32,
+) {
+    let length_unit = world.settings.length_unit;
+    if let Some(body) = body_mut(world, id) {
+        let activation = body.activation_mut();
+        activation.normalized_linear_threshold = linear / length_unit;
+        activation.angular_threshold = angular;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_pose(world: &World, id: u64, output: &mut BodyPose) -> bool {
+    let Some(body) = world
+        .handles
+        .get(&id)
+        .and_then(|handle| world.bodies.get(*handle))
+    else {
+        return false;
+    };
+    *output = BodyPose {
+        position: body.translation().into(),
+        rotation: body.rotation().to_array(),
+    };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_target(world: &mut World, id: u64, position: Vec3) {
+    if let Some(&handle) = world.handles.get(&id) {
+        world.bodies[handle].set_next_kinematic_translation(position.into());
+    }
+}
+
+/// Moves a body to *position* without simulating the path, keeping its
+/// rotation and velocity. A kinematic body's pending target moves with it.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_teleport(world: &mut World, id: u64, position: Vec3) -> bool {
+    let Some(body) = world
+        .handles
+        .get(&id)
+        .and_then(|handle| world.bodies.get_mut(*handle))
+    else {
+        return false;
+    };
+    body.set_translation(position.into(), true);
+    if body.is_kinematic() {
+        body.set_next_kinematic_translation(position.into());
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_velocity(world: &mut World, id: u64, velocity: Vec3) {
+    if let Some(body) = world
+        .handles
+        .get(&id)
+        .and_then(|handle| world.bodies.get_mut(*handle))
+    {
+        body.set_linvel(velocity.into(), true);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_cast(
+    world: &World,
+    from: Vec3,
+    direction: Vec3,
+    distance: f32,
+    radius: f32,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+    output: &mut Hit,
+) -> bool {
+    let groups = if category == u32::MAX && mask == u32::MAX {
+        None
+    } else {
+        Some(collision_groups(category, mask))
+    };
+    let queries = world.queries(exclude, groups);
+    let ray = Ray::new(from.into(), direction.into());
+    let (collider, distance, point, normal) = if radius > 0.0 {
+        let origin = Pose::from_translation(from.into());
+        let shape = SharedShape::ball(radius);
+        let options = ShapeCastOptions {
+            max_time_of_impact: distance,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+            ..Default::default()
+        };
+        let Some((collider, hit)) =
+            queries.cast_shape(&origin, direction.into(), shape.as_ref(), options)
+        else {
+            return false;
+        };
+        (collider, hit.time_of_impact, hit.witness1, hit.normal1)
+    } else {
+        let Some((collider, hit)) = queries.cast_ray_and_get_normal(&ray, distance, true) else {
+            return false;
+        };
+        (
+            collider,
+            hit.time_of_impact,
+            ray.point_at(hit.time_of_impact),
+            hit.normal,
+        )
+    };
+    *output = Hit {
+        body: world.colliders[collider].user_data as u64,
+        distance,
+        point: point.into(),
+        normal: normal.into(),
+    };
+    true
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_move_character(
+    world: &mut World,
+    id: u64,
+    delta: Vec3,
+    margin: f32,
+    snap: f32,
+    output: &mut Vec3,
+) -> bool {
+    let Some(&handle) = world.handles.get(&id) else {
+        return false;
+    };
+    let body = &world.bodies[handle];
+    let Some(&collider) = body.colliders().first() else {
+        return false;
+    };
+    let shape = world.colliders[collider].shape();
+    let origin = body.position();
+    let query = world.queries(id, Some(world.colliders[collider].collision_groups()));
+    let mut controller = KinematicCharacterController {
+        offset: CharacterLength::Absolute(margin),
+        snap_to_ground: None,
+        ..Default::default()
+    };
+    // Separate lateral and vertical tests so resting contact cannot stall lateral travel.
+    let lateral = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape,
+        origin,
+        Vector::new(delta.x, 0.0, delta.z),
+        |_| {},
+    );
+    let mut after = *origin;
+    after.translation += lateral.translation;
+    if snap > 0.0 && delta.y <= 0.0 {
+        controller.snap_to_ground = Some(CharacterLength::Absolute(snap));
+    }
+    let vertical = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape,
+        &after,
+        Vector::new(0.0, delta.y, 0.0),
+        |_| {},
+    );
+    after.translation += vertical.translation;
+    *output = (lateral.translation + vertical.translation).into();
+    world.bodies[handle].set_next_kinematic_position(after);
+    vertical.grounded
+}

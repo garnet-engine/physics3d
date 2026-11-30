@@ -1,0 +1,9 @@
+name: garnet-physics3d
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+scripts:
+  postinstall: cargo build --locked --release --manifest-path native/Cargo.toml
+dependencies:
+  garnet-math:
+    path: ../math
