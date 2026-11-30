@@ -6,4 +6,5 @@ scripts:
   postinstall: cargo build --locked --release --manifest-path native/Cargo.toml
 dependencies:
   garnet-math:
-    path: ../math
+    github: garnet-engine/math
+    branch: main
