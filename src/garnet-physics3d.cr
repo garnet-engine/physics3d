@@ -1,9 +1,11 @@
 require "garnet-math"
 
 {% if flag?(:win32) %}
-  # The system libraries Rust's std needs, as printed by
-  # `cargo rustc --release -- --print native-static-libs` for x86_64-pc-windows-msvc.
-  @[Link(ldflags: "\"#{__DIR__}/../native/target/release/garnet_physics3d.lib\" kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib")]
+  # The system libraries Rust's std needs: those printed by
+  # `cargo rustc --release -- --print native-static-libs` for
+  # x86_64-pc-windows-msvc, plus synchronization.lib for WaitOnAddress,
+  # which std links as raw-dylib and so leaves out of that list.
+  @[Link(ldflags: "\"#{__DIR__}/../native/target/release/garnet_physics3d.lib\" kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib")]
 {% else %}
   @[Link(ldflags: "\"#{__DIR__}/../native/target/release/libgarnet_physics3d.a\"")]
 {% end %}
