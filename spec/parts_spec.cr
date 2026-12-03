@@ -125,4 +125,38 @@ describe "Garnet::Physics3D column queries" do
       world.close
     end
   end
+
+  it "reports columns deep inside shapes much wider than themselves" do
+    world = P::World.new
+    begin
+      # A wide, squat trunk like Tideweave's scaled tree colliders.
+      world.cylinder(:static, 3.087_f32, 9.702_f32, at: V.new(-46_f32, -0.747_f32, -16_f32))
+      world.sphere(:static, 9.7_f32, at: V.new(46_f32, 0_f32, 16_f32))
+      missed = [] of {Float32, Float32}
+      [{-46_f32, -16_f32}, {46_f32, 16_f32}].each do |(center_x, center_z)|
+        (-18..18).each do |i|
+          (-18..18).each do |j|
+            dx, dz = i * 0.5_f32, j * 0.5_f32
+            next unless dx * dx + dz * dz < 9_f32 * 9_f32
+            missed << {center_x + dx, center_z + dz} unless world.column_blocked?(center_x + dx, center_z + dz, 0.45_f32)
+          end
+        end
+      end
+      missed.should be_empty
+
+      # Every interior column is pushed out to the rim.
+      stuck = [] of {Float32, Float32}
+      (-18..18).each do |i|
+        (-18..18).each do |j|
+          dx, dz = i * 0.5_f32, j * 0.5_f32
+          next unless dx * dx + dz * dz < 9_f32 * 9_f32
+          x, z = world.resolve_column(-46_f32 + dx, -16_f32 + dz, 0.45_f32)
+          stuck << {dx, dz} if world.column_blocked?(x, z, 0.44_f32)
+        end
+      end
+      stuck.should be_empty
+    ensure
+      world.close
+    end
+  end
 end
