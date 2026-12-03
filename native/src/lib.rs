@@ -104,6 +104,11 @@ pub struct ColliderPart {
     kind: i32,
     dimensions: Vec3,
     offset: Vec3,
+    rotation: [f32; 4],
+    points: *const Vec3,
+    point_count: usize,
+    indices: *const u32,
+    index_count: usize,
 }
 
 pub struct World {
@@ -143,6 +148,28 @@ impl World {
             &mut self.bodies,
         );
         self.handles.insert(id, body);
+        self.refresh(body);
+    }
+
+    /// Moves a body's colliders to its current pose and updates their
+    /// broad-phase bounds, so queries see a new or teleported body before the
+    /// next step.
+    fn refresh(&mut self, body: RigidBodyHandle) {
+        let Some(parent) = self.bodies.get(body) else {
+            return;
+        };
+        let pose = *parent.position();
+        let attached = parent.colliders().to_vec();
+        for handle in attached {
+            let Some(collider) = self.colliders.get_mut(handle) else {
+                continue;
+            };
+            if let Some(relative) = collider.position_wrt_parent().copied() {
+                collider.set_position(pose * relative);
+            }
+            let aabb = collider.compute_broad_phase_aabb(&self.settings, &self.bodies);
+            self.broad.set_aabb(&self.settings, handle, aabb);
+        }
     }
 
     fn queries(&self, exclude: u64, groups: Option<InteractionGroups>) -> QueryPipeline<'_> {
@@ -235,8 +262,53 @@ pub extern "C" fn garnet_physics3d_insert(
     world.add(id, kind, at, collider);
 }
 
+/// Builds the shape of one compound part, or `None` for a degenerate hull or
+/// an invalid triangle mesh.
+///
 /// # Safety
-/// Parts must point to a readable array of count compound shapes.
+/// The part's point and index pointers must address readable arrays of their
+/// supplied lengths (or be null with a zero length).
+unsafe fn part_shape(part: &ColliderPart) -> Option<SharedShape> {
+    let size = part.dimensions;
+    let points = || -> Vec<Vector> {
+        if part.points.is_null() || part.point_count == 0 {
+            return Vec::new();
+        }
+        // Crystal keeps the arrays alive for the duration of the call.
+        unsafe { std::slice::from_raw_parts(part.points, part.point_count) }
+            .iter()
+            .copied()
+            .map(Vector::from)
+            .collect()
+    };
+    Some(match part.kind {
+        1 => SharedShape::ball(size.x),
+        2 => SharedShape::capsule_y(size.x, size.y),
+        3 => SharedShape::cylinder(size.x, size.y),
+        4 => SharedShape::cone(size.x, size.y),
+        5 => SharedShape::convex_hull(&points())?,
+        6 => {
+            if part.indices.is_null() || part.index_count == 0 {
+                return None;
+            }
+            let indices = unsafe { std::slice::from_raw_parts(part.indices, part.index_count) };
+            let triangles = indices
+                .chunks_exact(3)
+                .map(|i| [i[0], i[1], i[2]])
+                .collect();
+            SharedShape::trimesh(points(), triangles).ok()?
+        }
+        _ => SharedShape::cuboid(size.x, size.y, size.z),
+    })
+}
+
+/// Creates one body from posed parts. A single part becomes the body's only
+/// collider; several parts form a compound, which cannot hold a triangle
+/// mesh. Returns false, adding nothing, when a part's shape is invalid.
+///
+/// # Safety
+/// Parts must point to a readable array of count compound shapes, each with
+/// readable point and index arrays of its supplied lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn garnet_physics3d_compound(
     world: &mut World,
@@ -248,27 +320,32 @@ pub unsafe extern "C" fn garnet_physics3d_compound(
     category: u32,
     mask: u32,
     sensor: bool,
-) {
+) -> bool {
     let parts = unsafe { std::slice::from_raw_parts(parts, count) };
-    let parts = parts
-        .iter()
-        .map(|part| {
-            let size = part.dimensions;
-            let shape = match part.kind {
-                1 => SharedShape::ball(size.x),
-                2 => SharedShape::capsule_y(size.x, size.y),
-                _ => SharedShape::cuboid(size.x, size.y, size.z),
-            };
-            (Pose::from_translation(part.offset.into()), shape)
-        })
-        .collect();
-    let mut collider = ColliderBuilder::compound(parts)
-        .collision_groups(collision_groups(category, mask))
-        .sensor(sensor);
+    let mut shapes = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Some(shape) = (unsafe { part_shape(part) }) else {
+            return false;
+        };
+        if parts.len() > 1 && part.kind == 6 {
+            return false;
+        }
+        let pose = Pose::from_parts(part.offset.into(), rotation(part.rotation));
+        shapes.push((pose, shape));
+    }
+    let mut collider = if shapes.len() == 1 {
+        let (pose, shape) = shapes.pop().unwrap();
+        ColliderBuilder::new(shape).position(pose)
+    } else {
+        ColliderBuilder::compound(shapes)
+    }
+    .collision_groups(collision_groups(category, mask))
+    .sensor(sensor);
     if sensor {
         collider = collider.active_collision_types(ActiveCollisionTypes::all());
     }
     world.add(id, kind, at, collider);
+    true
 }
 
 fn joint_frame(anchor: Vec3, axis: Vec3) -> Pose {
@@ -736,6 +813,9 @@ pub extern "C" fn garnet_physics3d_teleport_pose(world: &mut World, id: u64, pos
         if body.is_kinematic() {
             body.set_next_kinematic_position(pose);
         }
+        if let Some(&handle) = world.handles.get(&id) {
+            world.refresh(handle);
+        }
     }
 }
 
@@ -934,6 +1014,9 @@ pub extern "C" fn garnet_physics3d_teleport(world: &mut World, id: u64, position
     body.set_translation(position.into(), true);
     if body.is_kinematic() {
         body.set_next_kinematic_translation(position.into());
+    }
+    if let Some(&handle) = world.handles.get(&id) {
+        world.refresh(handle);
     }
     true
 }
@@ -1270,4 +1353,136 @@ pub unsafe extern "C" fn garnet_physics3d_debug_aabbs(
         count += 1;
     }
     count
+}
+
+/// The solid colliders a vertical column overlaps: a Y-axis cylinder of
+/// `radius` around `(x, z)` spanning `bottom` to `top`. Each candidate is
+/// tested against the column clipped to the candidate's height, which keeps
+/// the test precise for very tall columns.
+fn column_hits(
+    queries: &QueryPipeline<'_>,
+    x: f32,
+    z: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+) -> Vec<ColliderHandle> {
+    let bounds = Aabb::new(
+        Vector::new(x - radius, bottom, z - radius),
+        Vector::new(x + radius, top, z + radius),
+    );
+    queries
+        .intersect_aabb_conservative(bounds)
+        .filter(|(_, collider)| {
+            let aabb = collider.compute_aabb();
+            let (low, high) = (bottom.max(aabb.mins.y), top.min(aabb.maxs.y));
+            if high < low {
+                return false;
+            }
+            let half = ((high - low) * 0.5).max(1.0e-4);
+            let column = SharedShape::cylinder(half, radius);
+            let pose = Pose::from_translation(Vector::new(x, low + half, z));
+            let pos12 = pose.inv_mul(collider.position());
+            queries
+                .dispatcher
+                .intersection_test(&pos12, column.as_ref(), collider.shape())
+                == Ok(true)
+        })
+        .map(|(handle, _)| handle)
+        .collect()
+}
+
+fn column_groups(category: u32, mask: u32) -> Option<InteractionGroups> {
+    if category == u32::MAX && mask == u32::MAX {
+        None
+    } else {
+        Some(collision_groups(category, mask))
+    }
+}
+
+/// Reports whether any solid collider overlaps the vertical column at
+/// `(x, z)`. Sensors and the `exclude` body are skipped.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_column_blocked(
+    world: &World,
+    x: f32,
+    z: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+) -> bool {
+    let queries = world.queries(exclude, column_groups(category, mask));
+    !column_hits(&queries, x, z, radius, bottom, top).is_empty()
+}
+
+/// Pushes the vertical column at `(x, z)` out of the solid colliders it
+/// overlaps, moving only in X and Z, for top-down character movement.
+/// Each collider is tested against a column taller than the collider, so
+/// the separating direction is horizontal for upright shapes. Writes the
+/// resolved position to `output` (Y is zero) and returns whether it moved.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_column_resolve(
+    world: &World,
+    x: f32,
+    z: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+    iterations: u32,
+    output: &mut Vec3,
+) -> bool {
+    let queries = world.queries(exclude, column_groups(category, mask));
+    let dispatcher = world.narrow.query_dispatcher();
+    let (mut px, mut pz) = (x, z);
+    let mut moved_any = false;
+    for _ in 0..iterations.max(1) {
+        let mut moved = false;
+        for handle in column_hits(&queries, px, pz, radius, bottom, top) {
+            let collider = &world.colliders[handle];
+            let aabb = collider.compute_aabb();
+            let extent = aabb.half_extents();
+            let pad = 2.0 * (radius + extent.x.max(extent.z)) + 1.0;
+            let half = extent.y + pad;
+            let center = Pose::from_translation(Vector::new(px, aabb.center().y, pz));
+            let column = SharedShape::cylinder(half, radius);
+            let pos12 = center.inv_mul(collider.position());
+            let Ok(Some(contact)) =
+                dispatcher.contact(&pos12, column.as_ref(), collider.shape(), 0.0)
+            else {
+                continue;
+            };
+            if contact.dist >= 0.0 {
+                continue;
+            }
+            let depth = -contact.dist;
+            // The column is unrotated, so its local normal is a world direction.
+            let (nx, nz) = (contact.normal1.x, contact.normal1.z);
+            let horizontal = (nx * nx + nz * nz).sqrt();
+            let (dx, dz) = if horizontal < 1.0e-3 {
+                (depth, 0.0)
+            } else {
+                let scale = depth / horizontal.max(0.2) / horizontal;
+                (-nx * scale, -nz * scale)
+            };
+            px += dx;
+            pz += dz;
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+        moved_any = true;
+    }
+    *output = Vec3 {
+        x: px,
+        y: 0.0,
+        z: pz,
+    };
+    moved_any
 }
