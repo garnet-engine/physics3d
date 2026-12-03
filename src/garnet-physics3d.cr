@@ -1,6 +1,12 @@
 require "garnet-math"
 
-@[Link(ldflags: "\"#{__DIR__}/../native/target/release/libgarnet_physics3d.a\"")]
+{% if flag?(:win32) %}
+  # The system libraries Rust's std needs, as printed by
+  # `cargo rustc --release -- --print native-static-libs` for x86_64-pc-windows-msvc.
+  @[Link(ldflags: "\"#{__DIR__}/../native/target/release/garnet_physics3d.lib\" kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib")]
+{% else %}
+  @[Link(ldflags: "\"#{__DIR__}/../native/target/release/libgarnet_physics3d.a\"")]
+{% end %}
 lib LibGarnetPhysics3D
   struct Vec3
     x : Float32
