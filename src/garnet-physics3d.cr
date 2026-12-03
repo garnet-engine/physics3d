@@ -65,6 +65,12 @@ lib LibGarnetPhysics3D
     offset : Vec3
   end
 
+  struct DebugAabb
+    body : UInt64
+    min : Vec3
+    max : Vec3
+  end
+
   fun create = garnet_physics3d_new(gravity : Vec3, seconds : Float32) : Void*
   fun destroy = garnet_physics3d_drop(world : Void*)
   fun insert = garnet_physics3d_insert(world : Void*, id : UInt64, kind : Int32, shape : Int32, dimensions : Vec3, at : Vec3, category : UInt32, mask : UInt32, sensor : Bool)
@@ -108,6 +114,11 @@ lib LibGarnetPhysics3D
   fun teleport = garnet_physics3d_teleport(world : Void*, id : UInt64, position : Vec3) : Bool
   fun cast = garnet_physics3d_cast(world : Void*, from : Vec3, direction : Vec3, distance : Float32, radius : Float32, exclude : UInt64, category : UInt32, mask : UInt32, output : Hit*) : Bool
   fun character = garnet_physics3d_move_character(world : Void*, id : UInt64, delta : Vec3, margin : Float32, snap : Float32, output : Vec3*) : Bool
+  fun convex_hull = garnet_physics3d_convex_hull(world : Void*, id : UInt64, kind : Int32, points : Vec3*, count : LibC::SizeT, at : Vec3, category : UInt32, mask : UInt32, sensor : Bool) : Bool
+  fun cast_shape = garnet_physics3d_cast_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, from : Vec3, direction : Vec3, distance : Float32, exclude : UInt64, category : UInt32, mask : UInt32, output : Hit*) : Bool
+  fun overlap_shape = garnet_physics3d_overlap_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, center : Vec3, exclude : UInt64, category : UInt32, mask : UInt32, output : UInt64*, capacity : LibC::SizeT) : LibC::SizeT
+  fun character_ex = garnet_physics3d_move_character_ex(world : Void*, id : UInt64, delta : Vec3, margin : Float32, snap : Float32, max_slope_climb : Float32, min_slope_slide : Float32, autostep_height : Float32, autostep_width : Float32, autostep_dynamic : Bool, output : Vec3*) : Bool
+  fun debug_aabbs = garnet_physics3d_debug_aabbs(world : Void*, output : DebugAabb*, capacity : LibC::SizeT) : LibC::SizeT
 end
 
 # Base class for every error raised by Garnet shards.
