@@ -13,6 +13,10 @@ cargo build --locked --release --manifest-path physics3d/native/Cargo.toml
 CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):$PWD/math/src" crystal spec physics3d/spec
 ```
 
+On Windows, install Rust with rustup's default `x86_64-pc-windows-msvc`
+toolchain and Visual Studio 2022 with the C++ workload. The same `cargo`
+command produces `native/target/release/garnet_physics3d.lib`.
+
 Use `CharacterMotor` to combine camera-relative movement with gravity and
 jump height. Provide named actions through `garnet-input` or your own game
 code. `CameraArm` sweeps from a pivot, contracts immediately under obstruction,
