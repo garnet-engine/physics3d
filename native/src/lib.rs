@@ -1,7 +1,7 @@
 use rapier3d::control::{CharacterLength, KinematicCharacterController};
 use rapier3d::geometry::{Array2, Ray};
 use rapier3d::math::{Pose, Vector};
-use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::parry::query::{QueryDispatcher, ShapeCastOptions};
 use rapier3d::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -1359,6 +1359,34 @@ pub unsafe extern "C" fn garnet_physics3d_debug_aabbs(
 /// `radius` around `(x, z)` spanning `bottom` to `top`. Each candidate is
 /// tested against the column clipped to the candidate's height, which keeps
 /// the test precise for very tall columns.
+/// Whether the vertical column at `(x, z)` between `bottom` and `top`
+/// overlaps `collider`, clipped to the collider's height for precision.
+fn column_overlaps(
+    dispatcher: &dyn QueryDispatcher,
+    collider: &Collider,
+    x: f32,
+    z: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+) -> bool {
+    let aabb = collider.compute_aabb();
+    let (low, high) = (bottom.max(aabb.mins.y), top.min(aabb.maxs.y));
+    if high < low {
+        return false;
+    }
+    let half = ((high - low) * 0.5).max(1.0e-4);
+    let column = SharedShape::cylinder(half, radius);
+    let pose = Pose::from_translation(Vector::new(x, low + half, z));
+    let pos12 = pose.inv_mul(collider.position());
+    // GJK can miss a narrow column deep inside a much wider shape, so a
+    // column whose axis passes through the shape also overlaps.
+    dispatcher.intersection_test(&pos12, column.as_ref(), collider.shape()) == Ok(true)
+        || collider
+            .shape()
+            .contains_point(collider.position(), Vector::new(x, low + half, z))
+}
+
 fn column_hits(
     queries: &QueryPipeline<'_>,
     x: f32,
@@ -1374,22 +1402,51 @@ fn column_hits(
     queries
         .intersect_aabb_conservative(bounds)
         .filter(|(_, collider)| {
-            let aabb = collider.compute_aabb();
-            let (low, high) = (bottom.max(aabb.mins.y), top.min(aabb.maxs.y));
-            if high < low {
-                return false;
-            }
-            let half = ((high - low) * 0.5).max(1.0e-4);
-            let column = SharedShape::cylinder(half, radius);
-            let pose = Pose::from_translation(Vector::new(x, low + half, z));
-            let pos12 = pose.inv_mul(collider.position());
-            queries
-                .dispatcher
-                .intersection_test(&pos12, column.as_ref(), collider.shape())
-                == Ok(true)
+            column_overlaps(queries.dispatcher, collider, x, z, radius, bottom, top)
         })
         .map(|(handle, _)| handle)
         .collect()
+}
+
+/// The X/Z push that separates the column from `collider` when the contact
+/// query fails (deep inside a much wider shape): away from the collider's
+/// center, as far as bisection finds it still overlapping.
+fn column_escape(
+    dispatcher: &dyn QueryDispatcher,
+    collider: &Collider,
+    x: f32,
+    z: f32,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    reach: f32,
+) -> (f32, f32) {
+    let center = collider.compute_aabb().center();
+    let (mut ux, mut uz) = (x - center.x, z - center.z);
+    let length = (ux * ux + uz * uz).sqrt();
+    if length < 1.0e-4 {
+        (ux, uz) = (1.0, 0.0);
+    } else {
+        (ux, uz) = (ux / length, uz / length);
+    }
+    let (mut inside, mut outside) = (0.0_f32, reach);
+    for _ in 0..24 {
+        let mid = (inside + outside) * 0.5;
+        if column_overlaps(
+            dispatcher,
+            collider,
+            x + ux * mid,
+            z + uz * mid,
+            radius,
+            bottom,
+            top,
+        ) {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    (ux * outside, uz * outside)
 }
 
 fn column_groups(category: u32, mask: u32) -> Option<InteractionGroups> {
@@ -1452,23 +1509,21 @@ pub extern "C" fn garnet_physics3d_column_resolve(
             let center = Pose::from_translation(Vector::new(px, aabb.center().y, pz));
             let column = SharedShape::cylinder(half, radius);
             let pos12 = center.inv_mul(collider.position());
-            let Ok(Some(contact)) =
-                dispatcher.contact(&pos12, column.as_ref(), collider.shape(), 0.0)
-            else {
-                continue;
-            };
-            if contact.dist >= 0.0 {
-                continue;
-            }
-            let depth = -contact.dist;
-            // The column is unrotated, so its local normal is a world direction.
-            let (nx, nz) = (contact.normal1.x, contact.normal1.z);
-            let horizontal = (nx * nx + nz * nz).sqrt();
-            let (dx, dz) = if horizontal < 1.0e-3 {
-                (depth, 0.0)
-            } else {
-                let scale = depth / horizontal.max(0.2) / horizontal;
-                (-nx * scale, -nz * scale)
+            let (dx, dz) = match dispatcher.contact(&pos12, column.as_ref(), collider.shape(), 0.0)
+            {
+                Ok(Some(contact)) if contact.dist < 0.0 => {
+                    let depth = -contact.dist;
+                    // The column is unrotated, so its local normal is a world direction.
+                    let (nx, nz) = (contact.normal1.x, contact.normal1.z);
+                    let horizontal = (nx * nx + nz * nz).sqrt();
+                    if horizontal < 1.0e-3 {
+                        (depth, 0.0)
+                    } else {
+                        let scale = depth / horizontal.max(0.2) / horizontal;
+                        (-nx * scale, -nz * scale)
+                    }
+                }
+                _ => column_escape(dispatcher, collider, px, pz, radius, bottom, top, pad),
             };
             px += dx;
             pz += dz;
