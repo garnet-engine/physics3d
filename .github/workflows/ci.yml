@@ -55,7 +55,10 @@ jobs:
       - name: Install shards
         run: shards install
 
+      # cmd, not Git Bash: bash's /usr/bin/link.exe would shadow MSVC's
+      # linker, which cargo needs for build scripts.
       - name: Build native library
+        shell: cmd
         run: cargo build --locked --release --manifest-path native/Cargo.toml
 
       - name: Run specs
