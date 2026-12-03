@@ -130,3 +130,12 @@ world is Y-down and uses `+9.81`; both point down.
 
 See the [scene plugin](../physics3d-scene/README.md) for authored colliders,
 `Pose3D` publication and contact events.
+
+## Extended shapes, joints, queries, vehicles and debug wireframes
+
+- Shapes: `World#cylinder`, `World#cone`, and `World#convex_hull` complement boxes, spheres, capsules, compounds, heightfields and triangle meshes.
+- Joints: `World#prismatic_joint` and 6-DOF `World#generic_joint(first, second, JointAxes)` join fixed, spherical and revolute constraints.
+- Queries: `World#boxcast`, `World#capsulecast`, `World#overlap_sphere`, and `World#overlap_box`.
+- Character controller: `World#move_character(body, displacement, CharacterSettings)` exposes slope climb/slide limits and `autostep`.
+- Vehicles: `VehicleController` drives raycast suspension, steering, tire grip and drive/brake forces on a dynamic chassis `Body`.
+- Debug: `World#debug_drawing` exports world-space AABB wireframes (`DebugBounds` and `DebugLine`).

@@ -222,6 +222,8 @@ pub extern "C" fn garnet_physics3d_insert(
     let collider = match shape {
         1 => ColliderBuilder::ball(dimensions.x),
         2 => ColliderBuilder::capsule_y(dimensions.x, dimensions.y),
+        3 => ColliderBuilder::cylinder(dimensions.x, dimensions.y),
+        4 => ColliderBuilder::cone(dimensions.x, dimensions.y),
         _ => ColliderBuilder::cuboid(dimensions.x, dimensions.y, dimensions.z),
     };
     let mut collider = collider
@@ -292,6 +294,8 @@ pub extern "C" fn garnet_physics3d_joint(
     let locked = match spec.kind {
         1 => JointAxesMask::LOCKED_SPHERICAL_AXES,
         2 => JointAxesMask::LOCKED_REVOLUTE_AXES,
+        3 => JointAxesMask::LOCKED_PRISMATIC_AXES,
+        4 => JointAxesMask::from_bits_truncate(spec.swing as u8),
         _ => JointAxesMask::LOCKED_FIXED_AXES,
     };
     let mut joint = GenericJointBuilder::new(locked)
@@ -302,10 +306,24 @@ pub extern "C" fn garnet_physics3d_joint(
     let free: &[JointAxis] = match spec.kind {
         1 => &[JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ],
         2 => &[JointAxis::AngX],
+        3 => &[JointAxis::LinX],
+        4 => &[
+            JointAxis::LinX,
+            JointAxis::LinY,
+            JointAxis::LinZ,
+            JointAxis::AngX,
+            JointAxis::AngY,
+            JointAxis::AngZ,
+        ],
         _ => &[],
     };
     if spec.limited && !free.is_empty() {
-        joint.set_limits(JointAxis::AngX, [spec.limit_min, spec.limit_max]);
+        let primary = if spec.kind == 3 {
+            JointAxis::LinX
+        } else {
+            JointAxis::AngX
+        };
+        joint.set_limits(primary, [spec.limit_min, spec.limit_max]);
     }
     if spec.kind == 1 && spec.swing > 0.0 {
         joint.set_limits(JointAxis::AngY, [-spec.swing, spec.swing]);
@@ -313,7 +331,9 @@ pub extern "C" fn garnet_physics3d_joint(
     }
     if spec.stiffness > 0.0 || spec.damping > 0.0 {
         for &axis in free {
-            joint.set_motor_position(axis, 0.0, spec.stiffness, spec.damping);
+            if !locked.contains(axis.into()) {
+                joint.set_motor_position(axis, 0.0, spec.stiffness, spec.damping);
+            }
         }
     }
     let handle = world.impulse_joints.insert(left, right, joint, true);
@@ -343,6 +363,9 @@ pub extern "C" fn garnet_physics3d_joint_motor(
     let axis = match axis {
         1 => JointAxis::AngY,
         2 => JointAxis::AngZ,
+        3 => JointAxis::LinX,
+        4 => JointAxis::LinY,
+        5 => JointAxis::LinZ,
         _ => JointAxis::AngX,
     };
     if joint.data.locked_axes.contains(axis.into()) {
@@ -1030,4 +1053,221 @@ pub extern "C" fn garnet_physics3d_move_character(
     *output = (lateral.translation + vertical.translation).into();
     world.bodies[handle].set_next_kinematic_position(after);
     vertical.grounded
+}
+
+/// # Safety
+/// Points must point to a readable array of count Vec3s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_convex_hull(
+    world: &mut World,
+    id: u64,
+    kind: i32,
+    points: *const Vec3,
+    count: usize,
+    at: Vec3,
+    category: u32,
+    mask: u32,
+    sensor: bool,
+) -> bool {
+    if count < 4 {
+        return false;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(points, count) };
+    let pts: Vec<Vector> = slice.iter().copied().map(Vector::from).collect();
+    let Some(builder) = ColliderBuilder::convex_hull(&pts) else {
+        return false;
+    };
+    let mut collider = builder
+        .collision_groups(collision_groups(category, mask))
+        .sensor(sensor);
+    if sensor {
+        collider = collider.active_collision_types(ActiveCollisionTypes::all());
+    }
+    world.add(id, kind, at, collider);
+    true
+}
+
+/// Sweeps a box (0), sphere (1) or capsule-Y (2) along direction and returns the closest hit.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_cast_shape(
+    world: &World,
+    shape_kind: i32,
+    dimensions: Vec3,
+    from: Vec3,
+    direction: Vec3,
+    distance: f32,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+    output: &mut Hit,
+) -> bool {
+    let groups = if category == u32::MAX && mask == u32::MAX {
+        None
+    } else {
+        Some(collision_groups(category, mask))
+    };
+    let queries = world.queries(exclude, groups);
+    let shape = match shape_kind {
+        1 => SharedShape::ball(dimensions.x),
+        2 => SharedShape::capsule_y(dimensions.x, dimensions.y),
+        _ => SharedShape::cuboid(dimensions.x, dimensions.y, dimensions.z),
+    };
+    let origin = Pose::from_translation(from.into());
+    let options = ShapeCastOptions {
+        max_time_of_impact: distance,
+        stop_at_penetration: false,
+        compute_impact_geometry_on_penetration: true,
+        ..Default::default()
+    };
+    let Some((collider, hit)) =
+        queries.cast_shape(&origin, direction.into(), shape.as_ref(), options)
+    else {
+        return false;
+    };
+    *output = Hit {
+        body: world.colliders[collider].user_data as u64,
+        distance: hit.time_of_impact,
+        point: hit.witness1.into(),
+        normal: hit.normal1.into(),
+    };
+    true
+}
+
+/// # Safety
+/// Output must point to a writable array of at least capacity u64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_overlap_shape(
+    world: &World,
+    shape_kind: i32,
+    dimensions: Vec3,
+    center: Vec3,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let groups = if category == u32::MAX && mask == u32::MAX {
+        None
+    } else {
+        Some(collision_groups(category, mask))
+    };
+    let queries = world.queries(exclude, groups);
+    let shape = match shape_kind {
+        1 => SharedShape::ball(dimensions.x),
+        2 => SharedShape::capsule_y(dimensions.x, dimensions.y),
+        _ => SharedShape::cuboid(dimensions.x, dimensions.y, dimensions.z),
+    };
+    let pose = Pose::from_translation(center.into());
+    let out = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
+    let mut found = 0usize;
+    for (handle, _) in queries.intersect_shape(pose, shape.as_ref()) {
+        let body_id = world.colliders[handle].user_data as u64;
+        if found < capacity && !out[..found].contains(&body_id) {
+            out[found] = body_id;
+            found += 1;
+        }
+    }
+    found
+}
+
+/// Extended character controller supporting slope climb/slide angles and autostepping.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_move_character_ex(
+    world: &mut World,
+    id: u64,
+    delta: Vec3,
+    margin: f32,
+    snap: f32,
+    max_slope_climb: f32,
+    min_slope_slide: f32,
+    autostep_height: f32,
+    autostep_width: f32,
+    autostep_dynamic: bool,
+    output: &mut Vec3,
+) -> bool {
+    let Some(&handle) = world.handles.get(&id) else {
+        return false;
+    };
+    let body = &world.bodies[handle];
+    let Some(&collider) = body.colliders().first() else {
+        return false;
+    };
+    let shape = world.colliders[collider].shape();
+    let origin = body.position();
+    let query = world.queries(id, Some(world.colliders[collider].collision_groups()));
+    let autostep = if autostep_height > 0.0 && autostep_width > 0.0 {
+        Some(rapier3d::control::CharacterAutostep {
+            max_height: CharacterLength::Absolute(autostep_height),
+            min_width: CharacterLength::Absolute(autostep_width),
+            include_dynamic_bodies: autostep_dynamic,
+        })
+    } else {
+        None
+    };
+    let mut controller = KinematicCharacterController {
+        offset: CharacterLength::Absolute(margin),
+        max_slope_climb_angle: max_slope_climb,
+        min_slope_slide_angle: min_slope_slide,
+        autostep,
+        snap_to_ground: None,
+        ..Default::default()
+    };
+    let lateral = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape,
+        origin,
+        Vector::new(delta.x, 0.0, delta.z),
+        |_| {},
+    );
+    let mut after = *origin;
+    after.translation += lateral.translation;
+    if snap > 0.0 && delta.y <= 0.0 {
+        controller.snap_to_ground = Some(CharacterLength::Absolute(snap));
+    }
+    let vertical = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape,
+        &after,
+        Vector::new(0.0, delta.y, 0.0),
+        |_| {},
+    );
+    after.translation += vertical.translation;
+    *output = (lateral.translation + vertical.translation).into();
+    world.bodies[handle].set_next_kinematic_position(after);
+    vertical.grounded
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DebugAabb {
+    body: u64,
+    min: Vec3,
+    max: Vec3,
+}
+
+/// # Safety
+/// Output must point to a writable array of at least capacity DebugAabbs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_debug_aabbs(
+    world: &World,
+    output: *mut DebugAabb,
+    capacity: usize,
+) -> usize {
+    let out = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
+    let mut count = 0usize;
+    for (_, collider) in world.colliders.iter() {
+        let aabb = collider.compute_aabb();
+        if count < capacity {
+            out[count] = DebugAabb {
+                body: collider.user_data as u64,
+                min: aabb.mins.into(),
+                max: aabb.maxs.into(),
+            };
+        }
+        count += 1;
+    }
+    count
 }
