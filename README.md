@@ -30,9 +30,28 @@ capsule colliders also accept `sensor: true`. Read overlap transitions from
 skip sensors. Dynamic and kinematic bodies use their collider's filter when
 moving against the world.
 
-`World#compound` accepts translated box, sphere and capsule parts. For each
-part, use half extents for a box, X as the sphere radius, or X and Y as the
-capsule half-height and radius.
+`World#compound` builds one body from posed `ColliderPart`s: boxes,
+spheres, capsules, cylinders, cones, convex hulls and triangle meshes, each
+with an `offset` and `orientation` in body space. Use half extents for a box,
+X as the sphere radius, or X and Y as the half-height and radius of a
+capsule, cylinder or cone. `ColliderPart.convex_hull(points)` and
+`ColliderPart.triangle_mesh(points, indices)` carry their vertices. One part
+becomes the body's only collider; several form a compound, which can't hold a
+triangle mesh. A degenerate hull or invalid mesh raises `ArgumentError`.
+
+New and teleported bodies are visible to queries at once. Kinematic targets
+and simulated motion reach queries after the next step.
+
+## Column queries
+
+`column_blocked?(x, z, radius, bottom:, top:)` and `resolve_column(...)`
+test a vertical column: a Y-axis cylinder spanning `bottom` to `top`. They
+serve planar (top-down) movement, where height only decides which colliders
+count. `resolve_column` pushes the column out of what it overlaps in X and Z
+only and returns `{x, z}`, so a mover slides along walls and around posts.
+Both skip sensors, take an `exclude:` body and layer filters, and default to
+a column 10 km tall. `Garnet::Scene::CollisionWorld3D` uses them through
+`garnet-physics3d-scene`.
 
 ## Joints
 
@@ -133,7 +152,7 @@ See the [scene plugin](../physics3d-scene/README.md) for authored colliders,
 
 ## Extended shapes, joints, queries, vehicles and debug wireframes
 
-- Shapes: `World#cylinder`, `World#cone`, and `World#convex_hull` complement boxes, spheres, capsules, compounds, heightfields and triangle meshes.
+- Shapes: `World#cylinder`, `World#cone`, and `World#convex_hull` complement boxes, spheres, capsules, compounds, heightfields and triangle meshes. Compound parts cover the same shapes.
 - Joints: `World#prismatic_joint` and 6-DOF `World#generic_joint(first, second, JointAxes)` join fixed, spherical and revolute constraints.
 - Queries: `World#boxcast`, `World#capsulecast`, `World#overlap_sphere`, and `World#overlap_box`.
 - Character controller: `World#move_character(body, displacement, CharacterSettings)` exposes slope climb/slide limits and `autostep`.

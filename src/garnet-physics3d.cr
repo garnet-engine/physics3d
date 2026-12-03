@@ -63,6 +63,11 @@ lib LibGarnetPhysics3D
     kind : Int32
     dimensions : Vec3
     offset : Vec3
+    rotation : Float32[4]
+    points : Vec3*
+    point_count : LibC::SizeT
+    indices : UInt32*
+    index_count : LibC::SizeT
   end
 
   struct DebugAabb
@@ -75,7 +80,7 @@ lib LibGarnetPhysics3D
   fun destroy = garnet_physics3d_drop(world : Void*)
   fun insert = garnet_physics3d_insert(world : Void*, id : UInt64, kind : Int32, shape : Int32, dimensions : Vec3, at : Vec3, category : UInt32, mask : UInt32, sensor : Bool)
   fun compound = garnet_physics3d_compound(world : Void*, id : UInt64, kind : Int32, parts : ColliderPart*, count : LibC::SizeT,
-                                           at : Vec3, category : UInt32, mask : UInt32, sensor : Bool)
+                                           at : Vec3, category : UInt32, mask : UInt32, sensor : Bool) : Bool
   fun remove_joint = garnet_physics3d_remove_joint(world : Void*, id : UInt64) : Bool
   fun joint = garnet_physics3d_joint(world : Void*, id : UInt64, first : UInt64, second : UInt64, spec : JointSpec*) : Bool
   fun joint_motor = garnet_physics3d_joint_motor(world : Void*, id : UInt64, axis : Int32, target : Float32, stiffness : Float32, damping : Float32) : Bool
@@ -119,6 +124,8 @@ lib LibGarnetPhysics3D
   fun overlap_shape = garnet_physics3d_overlap_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, center : Vec3, exclude : UInt64, category : UInt32, mask : UInt32, output : UInt64*, capacity : LibC::SizeT) : LibC::SizeT
   fun character_ex = garnet_physics3d_move_character_ex(world : Void*, id : UInt64, delta : Vec3, margin : Float32, snap : Float32, max_slope_climb : Float32, min_slope_slide : Float32, autostep_height : Float32, autostep_width : Float32, autostep_dynamic : Bool, output : Vec3*) : Bool
   fun debug_aabbs = garnet_physics3d_debug_aabbs(world : Void*, output : DebugAabb*, capacity : LibC::SizeT) : LibC::SizeT
+  fun column_blocked = garnet_physics3d_column_blocked(world : Void*, x : Float32, z : Float32, radius : Float32, bottom : Float32, top : Float32, exclude : UInt64, category : UInt32, mask : UInt32) : Bool
+  fun column_resolve = garnet_physics3d_column_resolve(world : Void*, x : Float32, z : Float32, radius : Float32, bottom : Float32, top : Float32, exclude : UInt64, category : UInt32, mask : UInt32, iterations : UInt32, output : Vec3*) : Bool
 end
 
 # Base class for every error raised by Garnet shards.
@@ -176,14 +183,41 @@ module Garnet::Physics3D
   # Identifies one joint in one physics world.
   record Joint, world : UInt64, id : UInt64
 
+  # The shape of one `ColliderPart`.
   enum ColliderKind
     Box
     Sphere
     Capsule
+    # Y-aligned; dimensions X and Y are the half-height and radius.
+    Cylinder
+    # Y-aligned; dimensions X and Y are the half-height and base radius.
+    Cone
+    # The convex hull of the part's `points` (at least four, not coplanar).
+    ConvexHull
+    # Indexed triangles: the part's `points` and `indices`. Must be a body's only part.
+    TriangleMesh
   end
 
-  # One part of a compound body. See `World#compound` for the dimension conventions.
-  record ColliderPart, kind : ColliderKind, dimensions : Vector, offset : Vector = Vector.new
+  # One part of a body made by `World#compound`, posed in body space.
+  #
+  # See `World#compound` for the dimension conventions. `points` holds the
+  # vertices of a `ConvexHull` or `TriangleMesh`, and `indices` the
+  # triangle-mesh corners, three per triangle.
+  record ColliderPart, kind : ColliderKind, dimensions : Vector = Vector.new, offset : Vector = Vector.new,
+    orientation : Garnet::Math::Quaternion = Garnet::Math::Quaternion.new,
+    points : Array(Vector)? = nil, indices : Array(UInt32)? = nil do
+    # A convex hull part around *points*.
+    def self.convex_hull(points : Indexable(Vector), *, offset : Vector = Vector.new,
+                         orientation : Garnet::Math::Quaternion = Garnet::Math::Quaternion.new) : self
+      new(:convex_hull, Vector.new, offset, orientation, points.to_a)
+    end
+
+    # A triangle-mesh part from indexed triangles.
+    def self.triangle_mesh(points : Indexable(Vector), indices : Indexable(UInt32), *, offset : Vector = Vector.new,
+                           orientation : Garnet::Math::Quaternion = Garnet::Math::Quaternion.new) : self
+      new(:triangle_mesh, Vector.new, offset, orientation, points.to_a, indices.to_a)
+    end
+  end
   # The closest query hit: the body, distance along the cast, point and surface normal.
   record Hit, body : Body, distance : Float32, point : Vector, normal : Vector
 
@@ -404,26 +438,59 @@ module Garnet::Physics3D
       @bodies.delete(body.id)
     end
 
-    # Creates one body from translated box, sphere and capsule parts.
+    # Creates one body from posed parts.
     #
-    # Use half extents for a box, X as the sphere radius, or X and Y as the
-    # capsule half-height and radius.
+    # Dimensions by kind: half extents for a box; X as the sphere radius; X
+    # and Y as the half-height and radius of a capsule, cylinder or cone.
+    # Hulls and triangle meshes take their `points` (and `indices`). A single
+    # part becomes the body's only collider; several form a compound, which
+    # can't hold a triangle mesh. Raises `ArgumentError` for invalid parts.
+    #
+    # The body's colliders are visible to queries at once, before the next
+    # step.
     def compound(kind : BodyKind, parts : Indexable(ColliderPart), *, at : Vector = Vector.new,
                  category : Int = ALL_BITS, mask : Int = ALL_BITS, sensor = false) : Body
       check
       raise ArgumentError.new("Expected at least one collider part") if parts.empty?
+      if parts.size > 1 && parts.any?(&.kind.triangle_mesh?)
+        raise ArgumentError.new("A triangle mesh must be a body's only collider part")
+      end
+      buffers = [] of Array(LibGarnetPhysics3D::Vec3)
       compound = parts.map do |part|
-        x, y, z = part.dimensions.x, part.dimensions.y, part.dimensions.z
-        unless x > 0 && (part.kind.sphere? || y > 0) && (!part.kind.box? || z > 0)
-          raise ArgumentError.new("Invalid compound collider dimensions")
-        end
-        LibGarnetPhysics3D::ColliderPart.new(kind: part.kind.value, dimensions: native(part.dimensions), offset: native(part.offset))
+        validate(part)
+        points = part.points.try(&.map { |point| native(point) }) || [] of LibGarnetPhysics3D::Vec3
+        buffers << points
+        indices = part.indices || [] of UInt32
+        q = part.orientation
+        LibGarnetPhysics3D::ColliderPart.new(kind: part.kind.value, dimensions: native(part.dimensions), offset: native(part.offset),
+          rotation: StaticArray[q.x, q.y, q.z, q.w], points: points.to_unsafe, point_count: LibC::SizeT.new(points.size),
+          indices: indices.to_unsafe, index_count: LibC::SizeT.new(indices.size))
       end
       origin = native(at)
       body = allocate(kind)
-      LibGarnetPhysics3D.compound(@native, body.id, native_kind(kind), compound.to_unsafe, LibC::SizeT.new(compound.size), origin,
+      built = LibGarnetPhysics3D.compound(@native, body.id, native_kind(kind), compound.to_unsafe, LibC::SizeT.new(compound.size), origin,
         Physics3D.bits(category), Physics3D.bits(mask), sensor)
+      unless built
+        @bodies.delete(body.id)
+        raise ArgumentError.new("Degenerate convex hull or invalid triangle mesh part")
+      end
+      buffers.clear
       body
+    end
+
+    private def validate(part : ColliderPart) : Nil
+      x, y, z = part.dimensions.x, part.dimensions.y, part.dimensions.z
+      valid = case part.kind
+              in .box?                         then x > 0 && y > 0 && z > 0
+              in .sphere?                      then x > 0
+              in .capsule?, .cylinder?, .cone? then x > 0 && y > 0
+              in .convex_hull?                 then (part.points.try(&.size) || 0) >= 4
+              in .triangle_mesh?
+                points = part.points || [] of Vector
+                indices = part.indices || [] of UInt32
+                points.size >= 3 && !indices.empty? && indices.size % 3 == 0 && indices.all? { |i| i < points.size }
+              end
+      raise ArgumentError.new("Invalid #{part.kind} collider part") unless valid && part.dimensions.all?(&.finite?)
     end
 
     # Welds two bodies at local anchors. Anchors are in each body's local space. A positive `break_impulse` removes
