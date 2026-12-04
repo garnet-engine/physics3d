@@ -124,6 +124,42 @@ module Garnet::Physics3D
       overlap_query(1, Vector.new(r, 0_f32, 0_f32), center, exclude, category, mask)
     end
 
+    # Returns every non-sensor body overlapping a Y-aligned capsule at
+    # *center*, with segment *half_height* (caps excluded) and *radius*.
+    def overlap_capsule(center : Vector, half_height : Number, radius : Number, *, exclude : Body? = nil,
+                        category : Int = ALL_BITS, mask : Int = ALL_BITS) : Array(Body)
+      h, r = half_height.to_f32, radius.to_f32
+      raise ArgumentError.new("Expected a finite capsule with a positive radius") unless h.finite? && h >= 0 && r.finite? && r > 0
+      overlap_query(2, Vector.new(h, r, 0_f32), center, exclude, category, mask)
+    end
+
+    # Moves a Y-aligned capsule that isn't a body (segment *half_height*,
+    # *radius*, centered at *from*) by *displacement* with the kinematic
+    # character controller, and returns the translation it managed.
+    #
+    # The move slides along walls, climbs slopes up to
+    # `settings.max_slope_climb_angle`, steps onto ledges up to
+    # `settings.autostep_max_height` high and `autostep_min_width` deep,
+    # and, moving down or level, snaps down to ground within `settings.snap`.
+    # Sensors and the *exclude* body don't block. Nothing moves: apply the
+    # translation yourself. Use it for characters that keep their own
+    # position, such as scene entities without a body.
+    def move_shape(from : Vector, half_height : Number, radius : Number, displacement : Vector,
+                   settings : CharacterSettings = CharacterSettings.new, *, exclude : Body? = nil,
+                   category : Int = ALL_BITS, mask : Int = ALL_BITS) : Movement
+      check(exclude)
+      h, r = half_height.to_f32, radius.to_f32
+      unless h.finite? && h >= 0 && r.finite? && r > 0 && settings.margin.finite? && settings.margin > 0
+        raise ArgumentError.new("Expected a capsule with a positive radius and a positive margin")
+      end
+      moved = LibGarnetPhysics3D::Vec3.new
+      grounded = LibGarnetPhysics3D.move_shape(@native, 2, native(Vector.new(h, r, 0_f32)), native(from), native(displacement),
+        exclude.try(&.id) || 0_u64, Physics3D.bits(category), Physics3D.bits(mask), settings.margin, settings.snap,
+        settings.max_slope_climb_angle, settings.min_slope_slide_angle, settings.autostep_max_height,
+        settings.autostep_min_width, pointerof(moved))
+      Movement.new(vector(moved), grounded)
+    end
+
     # Returns every non-sensor body overlapping a box at *center* with *half_extents*.
     def overlap_box(center : Vector, half_extents : Vector, *, exclude : Body? = nil,
                     category : Int = ALL_BITS, mask : Int = ALL_BITS) : Array(Body)
@@ -229,5 +265,24 @@ module Garnet::Physics3D
         {c000, c010}, {c100, c110}, {c101, c111}, {c001, c011},
       }.each { |(a, b)| lines << DebugLine.new(a, b, body, kind) }
     end
+  end
+end
+
+module Garnet::Physics3D
+  # The vertices of the convex hull of *points*: the points a
+  # `ColliderKind::ConvexHull` part keeps. Use it to shrink a dense point
+  # cloud, such as a mesh's vertices, once, before building colliders from
+  # it. Returns an empty array for fewer than four points or collinear ones.
+  def self.hull_points(points : Indexable(Vector)) : Array(Vector)
+    return [] of Vector if points.size < 4
+    input = points.map do |point|
+      raise ArgumentError.new("Expected finite hull points") unless point.all?(&.finite?)
+      LibGarnetPhysics3D::Vec3.new(x: point.x, y: point.y, z: point.z)
+    end.to_a
+    count = LibGarnetPhysics3D.hull(input.to_unsafe, LibC::SizeT.new(input.size), Pointer(LibGarnetPhysics3D::Vec3).null, 0)
+    return [] of Vector if count == 0
+    output = Array(LibGarnetPhysics3D::Vec3).new(count) { LibGarnetPhysics3D::Vec3.new }
+    LibGarnetPhysics3D.hull(input.to_unsafe, LibC::SizeT.new(input.size), output.to_unsafe, LibC::SizeT.new(output.size))
+    output.map { |point| Vector.new(point.x, point.y, point.z) }
   end
 end

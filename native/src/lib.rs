@@ -53,6 +53,21 @@ pub struct Contact {
     point: Vec3,
     normal: Vec3,
     impulse: f32,
+    /// The part of `first` (see garnet_physics3d_attach); 0 for its first
+    /// collider and for solid contacts, which are reported per body.
+    first_part: u32,
+    /// The part of `second`, as for `first_part`.
+    second_part: u32,
+}
+
+/// The body id and part index stored in a collider's user data: the body in
+/// the low 64 bits, the part above them.
+fn body_of(collider: &Collider) -> u64 {
+    collider.user_data as u64
+}
+
+fn part_of(collider: &Collider) -> u32 {
+    (collider.user_data >> 64) as u32
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +145,10 @@ pub struct World {
     pipeline: PhysicsPipeline,
     settings: IntegrationParameters,
     gravity: Vector,
-    contacts: BTreeSet<(u64, u64, bool)>,
+    /// Touching pairs after the last step: (first body, first part, second
+    /// body, second part, sensor). Solid pairs use part 0 and the lower body
+    /// id first; sensor pairs put the sensor first.
+    contacts: BTreeSet<(u64, u32, u64, u32, bool)>,
     changes: Vec<Contact>,
 }
 
@@ -346,6 +364,163 @@ pub unsafe extern "C" fn garnet_physics3d_compound(
     }
     world.add(id, kind, at, collider);
     true
+}
+
+/// Adds one more collider to an existing body: a posed part with its own
+/// collision groups, sensor flag and material, numbered *part* in contact
+/// and trigger reports. Returns false, adding nothing, for an unknown body,
+/// part 0 (the body's first collider), an invalid shape or a triangle mesh.
+///
+/// # Safety
+/// The part's point and index pointers must address readable arrays of their
+/// supplied lengths (or be null with a zero length).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_attach(
+    world: &mut World,
+    id: u64,
+    part: u32,
+    shape: &ColliderPart,
+    category: u32,
+    mask: u32,
+    sensor: bool,
+    friction: f32,
+    restitution: f32,
+    density: f32,
+) -> bool {
+    let Some(&handle) = world.handles.get(&id) else {
+        return false;
+    };
+    if part == 0 || shape.kind == 6 {
+        return false;
+    }
+    let Some(built) = (unsafe { part_shape(shape) }) else {
+        return false;
+    };
+    let pose = Pose::from_parts(shape.offset.into(), rotation(shape.rotation));
+    let mut collider = ColliderBuilder::new(built)
+        .position(pose)
+        .collision_groups(collision_groups(category, mask))
+        .sensor(sensor)
+        .friction(friction)
+        .restitution(restitution)
+        .density(density)
+        .user_data(((part as u128) << 64) | id as u128);
+    if sensor {
+        collider = collider.active_collision_types(ActiveCollisionTypes::all());
+    }
+    world
+        .colliders
+        .insert_with_parent(collider.build(), handle, &mut world.bodies);
+    world.refresh(handle);
+    true
+}
+
+/// Computes the vertices of the convex hull of *points*, writing up to
+/// *capacity* of them to *output*. Returns the hull's vertex count (which
+/// can exceed *capacity*: call again with room for all), or 0 when the
+/// points are degenerate (fewer than four, or all collinear).
+///
+/// # Safety
+/// Points must address count readable Vec3s and output capacity writable ones.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_hull(
+    points: *const Vec3,
+    count: usize,
+    output: *mut Vec3,
+    capacity: usize,
+) -> usize {
+    if points.is_null() || count < 4 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(points, count) };
+    let pts: Vec<Vector> = slice.iter().copied().map(Vector::from).collect();
+    let Some(shape) = SharedShape::convex_hull(&pts) else {
+        return 0;
+    };
+    let Some(hull) = shape.as_convex_polyhedron() else {
+        return 0;
+    };
+    let vertices = hull.points();
+    if !output.is_null() {
+        let out = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
+        for (slot, point) in out.iter_mut().zip(vertices.iter()) {
+            *slot = (*point).into();
+        }
+    }
+    vertices.len()
+}
+
+/// Moves a free shape (not a body) from *from* by *delta* with Rapier's
+/// kinematic character controller, sliding along walls, climbing slopes up
+/// to *max_slope_climb* radians, stepping onto ledges up to *step_height*
+/// high (at least *step_width* deep), and snapping down to ground within
+/// *snap*. Shapes: box (0, half extents), sphere (1, radius in x) or a
+/// Y capsule (2, segment half-height in x and radius in y). The *exclude*
+/// body and sensors are ignored. Writes the translation actually applied to
+/// *output* and returns whether the shape ends on the ground.
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_move_shape(
+    world: &World,
+    shape_kind: i32,
+    dimensions: Vec3,
+    from: Vec3,
+    delta: Vec3,
+    exclude: u64,
+    category: u32,
+    mask: u32,
+    margin: f32,
+    snap: f32,
+    max_slope_climb: f32,
+    min_slope_slide: f32,
+    step_height: f32,
+    step_width: f32,
+    output: &mut Vec3,
+) -> bool {
+    let shape = match shape_kind {
+        1 => SharedShape::ball(dimensions.x),
+        2 => SharedShape::capsule_y(dimensions.x, dimensions.y),
+        _ => SharedShape::cuboid(dimensions.x, dimensions.y, dimensions.z),
+    };
+    let query = world.queries(exclude, column_groups(category, mask));
+    let autostep =
+        (step_height > 0.0 && step_width > 0.0).then_some(rapier3d::control::CharacterAutostep {
+            max_height: CharacterLength::Absolute(step_height),
+            min_width: CharacterLength::Absolute(step_width),
+            include_dynamic_bodies: false,
+        });
+    let mut controller = KinematicCharacterController {
+        offset: CharacterLength::Absolute(margin),
+        max_slope_climb_angle: max_slope_climb,
+        min_slope_slide_angle: min_slope_slide,
+        autostep,
+        snap_to_ground: None,
+        ..Default::default()
+    };
+    let origin = Pose::from_translation(from.into());
+    // Separate lateral and vertical moves so resting contact cannot stall lateral travel.
+    let lateral = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape.as_ref(),
+        &origin,
+        Vector::new(delta.x, 0.0, delta.z),
+        |_| {},
+    );
+    let mut after = origin;
+    after.translation += lateral.translation;
+    if snap > 0.0 && delta.y <= 0.0 {
+        controller.snap_to_ground = Some(CharacterLength::Absolute(snap));
+    }
+    let vertical = controller.move_shape(
+        world.settings.dt,
+        &query,
+        shape.as_ref(),
+        &after,
+        Vector::new(0.0, delta.y, 0.0),
+        |_| {},
+    );
+    *output = (lateral.translation + vertical.translation).into();
+    vertical.grounded
 }
 
 fn joint_frame(anchor: Vec3, axis: Vec3) -> Pose {
@@ -616,7 +791,7 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
         ) else {
             continue;
         };
-        let (a, b) = (c1.user_data as u64, c2.user_data as u64);
+        let (a, b) = (body_of(c1), body_of(c2));
         let mut impulse = 0.0;
         let mut point = Vector::ZERO;
         let mut normal = Vector::ZERO;
@@ -645,7 +820,7 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
                 impulse,
             },
         );
-        current.insert((key.0, key.1, false));
+        current.insert((key.0, 0, key.1, 0, false));
     }
     current.extend(
         world
@@ -657,21 +832,22 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
                 }
                 let first = world.colliders.get(first)?;
                 let second = world.colliders.get(second)?;
-                let a = first.user_data as u64;
-                let b = second.user_data as u64;
-                Some(if first.is_sensor() {
-                    (a, b, true)
+                let a = (body_of(first), part_of(first));
+                let b = (body_of(second), part_of(second));
+                // With two sensors, report the pair from the lower body first.
+                let (sensor, visitor) = if first.is_sensor() && (!second.is_sensor() || a <= b) {
+                    (a, b)
                 } else {
-                    (b, a, true)
-                })
+                    (b, a)
+                };
+                Some((sensor.0, sensor.1, visitor.0, visitor.1, true))
             }),
     );
     world.changes.clear();
-    world.changes.extend(
-        world
-            .contacts
-            .difference(&current)
-            .map(|&(first, second, sensor)| {
+    world
+        .changes
+        .extend(world.contacts.difference(&current).map(
+            |&(first, first_part, second, second_part, sensor)| {
                 let last = if sensor {
                     NO_CONTACT
                 } else {
@@ -689,13 +865,15 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
                     point: last.point,
                     normal: last.normal,
                     impulse: 0.0,
+                    first_part,
+                    second_part,
                 }
-            }),
-    );
-    world.changes.extend(
-        current
-            .difference(&world.contacts)
-            .map(|&(first, second, sensor)| {
+            },
+        ));
+    world
+        .changes
+        .extend(current.difference(&world.contacts).map(
+            |&(first, first_part, second, second_part, sensor)| {
                 let now = if sensor {
                     NO_CONTACT
                 } else {
@@ -709,9 +887,11 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
                     point: now.point,
                     normal: now.normal,
                     impulse: now.impulse,
+                    first_part,
+                    second_part,
                 }
-            }),
-    );
+            },
+        ));
     world.impacts.clear();
     if !world.impact_thresholds.is_empty() {
         for (&(first, second), now) in &data {
@@ -724,11 +904,13 @@ pub extern "C" fn garnet_physics3d_step(world: &mut World) {
                 world.impacts.push(Contact {
                     first,
                     second,
-                    began: !world.contacts.contains(&(first, second, false)),
+                    began: !world.contacts.contains(&(first, 0, second, 0, false)),
                     sensor: false,
                     point: now.point,
                     normal: now.normal,
                     impulse: now.impulse,
+                    first_part: 0,
+                    second_part: 0,
                 });
             }
         }
@@ -1078,7 +1260,7 @@ pub extern "C" fn garnet_physics3d_cast(
         )
     };
     *output = Hit {
-        body: world.colliders[collider].user_data as u64,
+        body: body_of(&world.colliders[collider]),
         distance,
         point: point.into(),
         normal: normal.into(),
@@ -1208,7 +1390,7 @@ pub extern "C" fn garnet_physics3d_cast_shape(
         return false;
     };
     *output = Hit {
-        body: world.colliders[collider].user_data as u64,
+        body: body_of(&world.colliders[collider]),
         distance: hit.time_of_impact,
         point: hit.witness1.into(),
         normal: hit.normal1.into(),
@@ -1245,7 +1427,7 @@ pub unsafe extern "C" fn garnet_physics3d_overlap_shape(
     let out = unsafe { std::slice::from_raw_parts_mut(output, capacity) };
     let mut found = 0usize;
     for (handle, _) in queries.intersect_shape(pose, shape.as_ref()) {
-        let body_id = world.colliders[handle].user_data as u64;
+        let body_id = body_of(&world.colliders[handle]);
         if found < capacity && !out[..found].contains(&body_id) {
             out[found] = body_id;
             found += 1;
@@ -1345,7 +1527,7 @@ pub unsafe extern "C" fn garnet_physics3d_debug_aabbs(
         let aabb = collider.compute_aabb();
         if count < capacity {
             out[count] = DebugAabb {
-                body: collider.user_data as u64,
+                body: body_of(collider),
                 min: aabb.mins.into(),
                 max: aabb.maxs.into(),
             };
