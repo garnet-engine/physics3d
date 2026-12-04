@@ -6,9 +6,9 @@ private alias V = P::Vector
 
 private def cube(half : Float32, at : V = V.new) : Array(V)
   corners = [] of V
-  [-half, half].each do |dx|
-    [-half, half].each do |dy|
-      [-half, half].each { |dz| corners << V.new(at.x + dx, at.y + dy, at.z + dz) }
+  [-half, half].each do |across|
+    [-half, half].each do |high|
+      [-half, half].each { |deep| corners << V.new(at.x + across, at.y + high, at.z + deep) }
     end
   end
   corners
