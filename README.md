@@ -39,6 +39,14 @@ capsule, cylinder or cone. `ColliderPart.convex_hull(points)` and
 becomes the body's only collider; several form a compound, which can't hold a
 triangle mesh. A degenerate hull or invalid mesh raises `ArgumentError`.
 
+`World#attach(body, number, part, category:, mask:, sensor:, friction:,
+restitution:, density:)` adds another collider to a body, with its own
+layers, sensor flag and material: a solid hull with a sensor ring, say.
+Sensor transitions name the colliders involved in `Contact#first_part` and
+`#second_part` (0 for a body's first collider, otherwise the attached part's
+number); solid contacts stay one per pair of bodies. `Physics3D.hull_points`
+reduces a point cloud, such as a mesh's vertices, to its hull's vertices.
+
 New and teleported bodies are visible to queries at once. Kinematic targets
 and simulated motion reach queries after the next step.
 
@@ -154,7 +162,7 @@ See the [scene plugin](../physics3d-scene/README.md) for authored colliders,
 
 - Shapes: `World#cylinder`, `World#cone`, and `World#convex_hull` complement boxes, spheres, capsules, compounds, heightfields and triangle meshes. Compound parts cover the same shapes.
 - Joints: `World#prismatic_joint` and 6-DOF `World#generic_joint(first, second, JointAxes)` join fixed, spherical and revolute constraints.
-- Queries: `World#boxcast`, `World#capsulecast`, `World#overlap_sphere`, and `World#overlap_box`.
-- Character controller: `World#move_character(body, displacement, CharacterSettings)` exposes slope climb/slide limits and `autostep`.
+- Queries: `World#boxcast`, `World#capsulecast`, `World#overlap_sphere`, `World#overlap_box` and `World#overlap_capsule`.
+- Character controller: `World#move_character(body, displacement, CharacterSettings)` exposes slope climb/slide limits and `autostep`. `World#move_shape(from, half_height, radius, displacement, settings, exclude:)` runs the same controller for a capsule that isn't a body and returns the translation, for characters that keep their own position.
 - Vehicles: `VehicleController` drives raycast suspension, steering, tire grip and drive/brake forces on a dynamic chassis `Body`.
 - Debug: `World#debug_drawing` exports world-space AABB wireframes (`DebugBounds` and `DebugLine`).

@@ -36,6 +36,8 @@ lib LibGarnetPhysics3D
     point : Vec3
     normal : Vec3
     impulse : Float32
+    first_part : UInt32
+    second_part : UInt32
   end
 
   struct JointSpec
@@ -125,6 +127,13 @@ lib LibGarnetPhysics3D
   fun character_ex = garnet_physics3d_move_character_ex(world : Void*, id : UInt64, delta : Vec3, margin : Float32, snap : Float32, max_slope_climb : Float32, min_slope_slide : Float32, autostep_height : Float32, autostep_width : Float32, autostep_dynamic : Bool, output : Vec3*) : Bool
   fun debug_aabbs = garnet_physics3d_debug_aabbs(world : Void*, output : DebugAabb*, capacity : LibC::SizeT) : LibC::SizeT
   fun column_blocked = garnet_physics3d_column_blocked(world : Void*, x : Float32, z : Float32, radius : Float32, bottom : Float32, top : Float32, exclude : UInt64, category : UInt32, mask : UInt32) : Bool
+  fun attach = garnet_physics3d_attach(world : Void*, id : UInt64, part : UInt32, shape : ColliderPart*, category : UInt32, mask : UInt32,
+                                       sensor : Bool, friction : Float32, restitution : Float32, density : Float32) : Bool
+  fun hull = garnet_physics3d_hull(points : Vec3*, count : LibC::SizeT, output : Vec3*, capacity : LibC::SizeT) : LibC::SizeT
+  fun move_shape = garnet_physics3d_move_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, from : Vec3, delta : Vec3,
+                                               exclude : UInt64, category : UInt32, mask : UInt32, margin : Float32, snap : Float32,
+                                               max_slope_climb : Float32, min_slope_slide : Float32, step_height : Float32,
+                                               step_width : Float32, output : Vec3*) : Bool
   fun column_resolve = garnet_physics3d_column_resolve(world : Void*, x : Float32, z : Float32, radius : Float32, bottom : Float32, top : Float32, exclude : UInt64, category : UInt32, mask : UInt32, iterations : UInt32, output : Vec3*) : Bool
 end
 
@@ -229,7 +238,11 @@ module Garnet::Physics3D
 
   # One begin or end transition between two bodies, or an impact.
   #
-  # For triggers, `first` is the sensor body. The same shape is used by
+  # For triggers, `first` is the sensor body (the lower body id when both
+  # are sensors), and `first_part` and `second_part` name the colliders of
+  # each body that overlap: 0 for a body's first collider, otherwise the
+  # part number given to `World#attach`. Solid contacts are reported once per
+  # pair of bodies, with both parts 0. The same shape is used by
   # `Garnet::Physics::Contact`. The normal points from `first` toward `second`.
   # Point and normal come from the strongest touching manifold. Impulse is the
   # total normal impulse of the step, zero for ended contacts and for pairs the
@@ -241,15 +254,22 @@ module Garnet::Physics3D
     getter point : Vector
     getter normal : Vector
     getter impulse : Float32
+    # The collider of `first` involved (see the type's notes).
+    getter first_part : UInt32
+    # The collider of `second` involved.
+    getter second_part : UInt32
 
     def initialize(@kind : ContactKind, @first : Body, @second : Body,
-                   @point : Vector = Vector.new, @normal : Vector = Vector.new, @impulse : Float32 = 0_f32)
+                   @point : Vector = Vector.new, @normal : Vector = Vector.new, @impulse : Float32 = 0_f32,
+                   *, @first_part : UInt32 = 0_u32, @second_part : UInt32 = 0_u32)
     end
 
     # Creates a transition from a began flag.
     def self.new(first : Body, second : Body, began : Bool, point : Vector = Vector.new,
-                 normal : Vector = Vector.new, impulse : Float32 = 0_f32) : self
-      new(began ? ContactKind::Begin : ContactKind::End, first, second, point, normal, impulse)
+                 normal : Vector = Vector.new, impulse : Float32 = 0_f32, *,
+                 first_part : UInt32 = 0_u32, second_part : UInt32 = 0_u32) : self
+      new(began ? ContactKind::Begin : ContactKind::End, first, second, point, normal, impulse,
+        first_part: first_part, second_part: second_part)
     end
 
     # Reports whether the bodies started touching.
@@ -456,16 +476,7 @@ module Garnet::Physics3D
         raise ArgumentError.new("A triangle mesh must be a body's only collider part")
       end
       buffers = [] of Array(LibGarnetPhysics3D::Vec3)
-      compound = parts.map do |part|
-        validate(part)
-        points = part.points.try(&.map { |point| native(point) }) || [] of LibGarnetPhysics3D::Vec3
-        buffers << points
-        indices = part.indices || [] of UInt32
-        q = part.orientation
-        LibGarnetPhysics3D::ColliderPart.new(kind: part.kind.value, dimensions: native(part.dimensions), offset: native(part.offset),
-          rotation: StaticArray[q.x, q.y, q.z, q.w], points: points.to_unsafe, point_count: LibC::SizeT.new(points.size),
-          indices: indices.to_unsafe, index_count: LibC::SizeT.new(indices.size))
-      end
+      compound = parts.map { |part| native_part(part, buffers) }
       origin = native(at)
       body = allocate(kind)
       built = LibGarnetPhysics3D.compound(@native, body.id, native_kind(kind), compound.to_unsafe, LibC::SizeT.new(compound.size), origin,
@@ -476,6 +487,44 @@ module Garnet::Physics3D
       end
       buffers.clear
       body
+    end
+
+    # Adds *part* to *body* as one more collider, with its own collision
+    # layers, sensor flag and material, and returns *number*, the part number
+    # contacts and triggers report for it (`Contact#first_part`). The body's
+    # first collider is part 0, so *number* must be at least 1; give each
+    # added part its own. Triangle meshes can't be added. The body's mass
+    # includes the part (at *density*).
+    #
+    # ```
+    # body = world.compound(:dynamic, [ColliderPart.new(:box, V.new(1, 1, 1))])
+    # world.attach(body, 1, ColliderPart.new(:sphere, V.new(2, 0, 0)), sensor: true)
+    # ```
+    def attach(body : Body, number : Int, part : ColliderPart, *, category : Int = ALL_BITS, mask : Int = ALL_BITS,
+               sensor : Bool = false, friction : Number = 0.5_f32, restitution : Number = 0_f32,
+               density : Number = 1_f32) : UInt32
+      check(body)
+      raise ArgumentError.new("Part numbers start at 1; the body's first collider is part 0") unless number >= 1
+      raise ArgumentError.new("A triangle mesh must be a body's only collider part") if part.kind.triangle_mesh?
+      buffers = [] of Array(LibGarnetPhysics3D::Vec3)
+      native_part = native_part(part, buffers)
+      unless LibGarnetPhysics3D.attach(@native, body.id, number.to_u32, pointerof(native_part), Physics3D.bits(category),
+               Physics3D.bits(mask), sensor, friction.to_f32, restitution.to_f32, density.to_f32)
+        raise ArgumentError.new("Degenerate convex hull part")
+      end
+      buffers.clear
+      number.to_u32
+    end
+
+    private def native_part(part : ColliderPart, buffers : Array(Array(LibGarnetPhysics3D::Vec3))) : LibGarnetPhysics3D::ColliderPart
+      validate(part)
+      points = part.points.try(&.map { |point| native(point) }) || [] of LibGarnetPhysics3D::Vec3
+      buffers << points
+      indices = part.indices || [] of UInt32
+      q = part.orientation
+      LibGarnetPhysics3D::ColliderPart.new(kind: part.kind.value, dimensions: native(part.dimensions), offset: native(part.offset),
+        rotation: StaticArray[q.x, q.y, q.z, q.w], points: points.to_unsafe, point_count: LibC::SizeT.new(points.size),
+        indices: indices.to_unsafe, index_count: LibC::SizeT.new(indices.size))
     end
 
     private def validate(part : ColliderPart) : Nil
@@ -909,7 +958,8 @@ module Garnet::Physics3D
 
     private def contact(native : LibGarnetPhysics3D::Contact) : Contact
       Contact.new(Body.new(@world, native.first), Body.new(@world, native.second), native.began,
-        vector(native.point), vector(native.normal), native.impulse)
+        vector(native.point), vector(native.normal), native.impulse,
+        first_part: native.first_part, second_part: native.second_part)
     end
 
     private def native(position : Vector, orientation : Garnet::Math::Quaternion) : LibGarnetPhysics3D::BodyPose
