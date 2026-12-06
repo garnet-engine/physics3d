@@ -45,6 +45,15 @@ pub struct Hit {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct CharacterHit {
+    body: u64,
+    point: Vec3,
+    normal: Vec3,
+    toi: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Contact {
     first: u64,
     second: u64,
@@ -150,6 +159,7 @@ pub struct World {
     /// id first; sensor pairs put the sensor first.
     contacts: BTreeSet<(u64, u32, u64, u32, bool)>,
     changes: Vec<Contact>,
+    character_hits: Vec<CharacterHit>,
 }
 
 impl World {
@@ -241,6 +251,7 @@ pub extern "C" fn garnet_physics3d_new(gravity: Vec3, seconds: f32) -> *mut Worl
         gravity: gravity.into(),
         contacts: BTreeSet::new(),
         changes: Vec::new(),
+        character_hits: Vec::new(),
     }))
 }
 
@@ -1277,6 +1288,7 @@ pub extern "C" fn garnet_physics3d_move_character(
     snap: f32,
     output: &mut Vec3,
 ) -> bool {
+    world.character_hits.clear();
     let Some(&handle) = world.handles.get(&id) else {
         return false;
     };
@@ -1292,6 +1304,7 @@ pub extern "C" fn garnet_physics3d_move_character(
         snap_to_ground: None,
         ..Default::default()
     };
+    let mut hits = Vec::new();
     // Separate lateral and vertical tests so resting contact cannot stall lateral travel.
     let lateral = controller.move_shape(
         world.settings.dt,
@@ -1299,7 +1312,14 @@ pub extern "C" fn garnet_physics3d_move_character(
         shape,
         origin,
         Vector::new(delta.x, 0.0, delta.z),
-        |_| {},
+        |collision| {
+            hits.push(CharacterHit {
+                body: body_of(&world.colliders[collision.handle]),
+                point: collision.hit.witness1.into(),
+                normal: collision.hit.normal1.into(),
+                toi: collision.hit.time_of_impact,
+            });
+        },
     );
     let mut after = *origin;
     after.translation += lateral.translation;
@@ -1312,11 +1332,19 @@ pub extern "C" fn garnet_physics3d_move_character(
         shape,
         &after,
         Vector::new(0.0, delta.y, 0.0),
-        |_| {},
+        |collision| {
+            hits.push(CharacterHit {
+                body: body_of(&world.colliders[collision.handle]),
+                point: collision.hit.witness1.into(),
+                normal: collision.hit.normal1.into(),
+                toi: collision.hit.time_of_impact,
+            });
+        },
     );
     after.translation += vertical.translation;
     *output = (lateral.translation + vertical.translation).into();
     world.bodies[handle].set_next_kinematic_position(after);
+    world.character_hits = hits;
     vertical.grounded
 }
 
@@ -1451,6 +1479,7 @@ pub extern "C" fn garnet_physics3d_move_character_ex(
     autostep_dynamic: bool,
     output: &mut Vec3,
 ) -> bool {
+    world.character_hits.clear();
     let Some(&handle) = world.handles.get(&id) else {
         return false;
     };
@@ -1478,13 +1507,21 @@ pub extern "C" fn garnet_physics3d_move_character_ex(
         snap_to_ground: None,
         ..Default::default()
     };
+    let mut hits = Vec::new();
     let lateral = controller.move_shape(
         world.settings.dt,
         &query,
         shape,
         origin,
         Vector::new(delta.x, 0.0, delta.z),
-        |_| {},
+        |collision| {
+            hits.push(CharacterHit {
+                body: body_of(&world.colliders[collision.handle]),
+                point: collision.hit.witness1.into(),
+                normal: collision.hit.normal1.into(),
+                toi: collision.hit.time_of_impact,
+            });
+        },
     );
     let mut after = *origin;
     after.translation += lateral.translation;
@@ -1497,12 +1534,41 @@ pub extern "C" fn garnet_physics3d_move_character_ex(
         shape,
         &after,
         Vector::new(0.0, delta.y, 0.0),
-        |_| {},
+        |collision| {
+            hits.push(CharacterHit {
+                body: body_of(&world.colliders[collision.handle]),
+                point: collision.hit.witness1.into(),
+                normal: collision.hit.normal1.into(),
+                toi: collision.hit.time_of_impact,
+            });
+        },
     );
     after.translation += vertical.translation;
     *output = (lateral.translation + vertical.translation).into();
     world.bodies[handle].set_next_kinematic_position(after);
+    world.character_hits = hits;
     vertical.grounded
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn garnet_physics3d_character_hit_count(world: &World) -> usize {
+    world.character_hits.len()
+}
+
+/// # Safety
+/// Output must point to a writable array of at least capacity CharacterHits.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn garnet_physics3d_character_hits(
+    world: &World,
+    output: *mut CharacterHit,
+    capacity: usize,
+) -> usize {
+    let count = world.character_hits.len().min(capacity);
+    if count > 0 {
+        let out = unsafe { std::slice::from_raw_parts_mut(output, count) };
+        out.copy_from_slice(&world.character_hits[..count]);
+    }
+    count
 }
 
 #[repr(C)]

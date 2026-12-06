@@ -28,6 +28,13 @@ lib LibGarnetPhysics3D
     normal : Vec3
   end
 
+  struct CharacterHit
+    body : UInt64
+    point : Vec3
+    normal : Vec3
+    toi : Float32
+  end
+
   struct Contact
     first : UInt64
     second : UInt64
@@ -125,6 +132,8 @@ lib LibGarnetPhysics3D
   fun cast_shape = garnet_physics3d_cast_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, from : Vec3, direction : Vec3, distance : Float32, exclude : UInt64, category : UInt32, mask : UInt32, output : Hit*) : Bool
   fun overlap_shape = garnet_physics3d_overlap_shape(world : Void*, shape_kind : Int32, dimensions : Vec3, center : Vec3, exclude : UInt64, category : UInt32, mask : UInt32, output : UInt64*, capacity : LibC::SizeT) : LibC::SizeT
   fun character_ex = garnet_physics3d_move_character_ex(world : Void*, id : UInt64, delta : Vec3, margin : Float32, snap : Float32, max_slope_climb : Float32, min_slope_slide : Float32, autostep_height : Float32, autostep_width : Float32, autostep_dynamic : Bool, output : Vec3*) : Bool
+  fun character_hit_count = garnet_physics3d_character_hit_count(world : Void*) : LibC::SizeT
+  fun character_hits = garnet_physics3d_character_hits(world : Void*, output : CharacterHit*, capacity : LibC::SizeT) : LibC::SizeT
   fun debug_aabbs = garnet_physics3d_debug_aabbs(world : Void*, output : DebugAabb*, capacity : LibC::SizeT) : LibC::SizeT
   fun column_blocked = garnet_physics3d_column_blocked(world : Void*, x : Float32, z : Float32, radius : Float32, bottom : Float32, top : Float32, exclude : UInt64, category : UInt32, mask : UInt32) : Bool
   fun attach = garnet_physics3d_attach(world : Void*, id : UInt64, part : UInt32, shape : ColliderPart*, category : UInt32, mask : UInt32,
@@ -346,12 +355,24 @@ module Garnet::Physics3D
     end
   end
 
+  # One slide collision encountered during `World#move_character`.
+  struct CharacterCollision
+    getter body : Body
+    getter point : Vector
+    getter normal : Vector
+    getter toi : Float32
+
+    def initialize(@body, @point, @normal, @toi)
+    end
+  end
+
   # Result of `World#move_character`.
   struct Movement
     getter translation : Vector
     getter? grounded : Bool
+    getter collisions : Array(CharacterCollision)
 
-    def initialize(@translation, @grounded)
+    def initialize(@translation, @grounded, @collisions = [] of CharacterCollision)
     end
   end
 
@@ -897,7 +918,18 @@ module Garnet::Physics3D
       end
       moved = LibGarnetPhysics3D::Vec3.new
       grounded = LibGarnetPhysics3D.character(@native, body.id, native(displacement), margin, snap, pointerof(moved))
-      Movement.new(vector(moved), grounded)
+      Movement.new(vector(moved), grounded, read_character_collisions)
+    end
+
+    private def read_character_collisions : Array(CharacterCollision)
+      count = LibGarnetPhysics3D.character_hit_count(@native).to_i
+      return [] of CharacterCollision if count <= 0
+      buffer = Array(LibGarnetPhysics3D::CharacterHit).new(count) { LibGarnetPhysics3D::CharacterHit.new }
+      read = LibGarnetPhysics3D.character_hits(@native, buffer.to_unsafe, count.to_u64).to_i
+      Array(CharacterCollision).new(read) do |idx|
+        hit = buffer[idx]
+        CharacterCollision.new(Body.new(@world, hit.body), vector(hit.point), vector(hit.normal), hit.toi)
+      end
     end
 
     # Releases the native world. Handles become stale. Repeated calls have no effect.
