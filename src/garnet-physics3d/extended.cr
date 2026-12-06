@@ -176,7 +176,7 @@ module Garnet::Physics3D
       grounded = LibGarnetPhysics3D.character_ex(@native, body.id, native(displacement),
         settings.margin, settings.snap, settings.max_slope_climb_angle, settings.min_slope_slide_angle,
         settings.autostep_max_height, settings.autostep_min_width, settings.autostep_dynamic?, pointerof(moved))
-      Movement.new(vector(moved), grounded)
+      Movement.new(vector(moved), grounded, read_character_collisions)
     end
 
     # Exports world-space AABB wireframes for every collider in this world.

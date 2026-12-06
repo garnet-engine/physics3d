@@ -8,4 +8,4 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-rapier3d = "=0.32.0"
+rapier3d = { version = "=0.32.0", features = ["parallel", "enhanced-determinism"] }
