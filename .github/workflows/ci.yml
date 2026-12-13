@@ -29,6 +29,11 @@ jobs:
       - name: Run specs
         run: CRYSTAL_PATH="src:$(crystal env CRYSTAL_PATH)" crystal spec
 
+      - name: Check the WebAssembly physics library
+        run: |
+          rustup target add wasm32-unknown-emscripten
+          cargo check --locked --target wasm32-unknown-emscripten --manifest-path native/Cargo.toml
+
   windows:
     runs-on: windows-latest
     timeout-minutes: 45
