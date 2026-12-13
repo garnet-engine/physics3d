@@ -8,9 +8,20 @@ a capsule-capable character controller and a swept camera arm. Queries
 use the last completed broad-phase step. Write body poses back to ordinary
 scene components after stepping.
 
+All targets use Rapier's enhanced determinism. Native builds also enable
+parallel stepping. WebAssembly uses a single thread because Rapier's
+`wasm32` physics hooks do not require thread safety.
+
 ```sh
 cargo build --locked --release --manifest-path physics3d/native/Cargo.toml
-CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):$PWD/math/src" crystal spec physics3d/spec
+CRYSTAL_PATH="$(crystal env CRYSTAL_PATH):$PWD/math/src:$PWD/reflect/src" crystal spec physics3d/spec
+```
+
+Check the web target without linking a full game with Emscripten.
+
+```sh
+rustup target add wasm32-unknown-emscripten
+cargo check --locked --target wasm32-unknown-emscripten --manifest-path physics3d/native/Cargo.toml
 ```
 
 On Windows, install Rust with rustup's default `x86_64-pc-windows-msvc`
